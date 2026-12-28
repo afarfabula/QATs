@@ -42,6 +42,18 @@ OP96_SLOTS: Tuple[Tuple[str, str, str], ...] = (
     ("fc2_a", "fc2", "act"),
 )
 
+OP108_SLOTS: Tuple[Tuple[str, str, str], ...] = (
+    ("qkv_w", "qkv", "weight"),
+    ("qkv_a", "qkv", "act"),
+    ("attn_mm_a", "attn_mm", "act"),
+    ("proj_w", "proj", "weight"),
+    ("proj_a", "proj", "act"),
+    ("fc1_w", "fc1", "weight"),
+    ("fc1_a", "fc1", "act"),
+    ("fc2_w", "fc2", "weight"),
+    ("fc2_a", "fc2", "act"),
+)
+
 WEIGHT_QUANT_ATTRS: Tuple[str, ...] = ("statsq_fn", "qk_quant", "v_quant", "lsqw_fn")
 ACT_QUANT_ATTRS: Tuple[str, ...] = (
     "input_quant_fn",
@@ -180,10 +192,70 @@ class MixedBitGateParam(nn.Module):
         self._mixed_bit_candidate_bits = tuple(cand_bits)
         self._mixed_bit_effective_bits = tuple(eff_bits)
         self._mixed_bit_labels = tuple(labels)
+        self._mixed_bit_forward_id: int = 0
+        self._cached_forward_id: int = -1
+        self._cached_probs: Optional[torch.Tensor] = None
+
+    def reset_forward_cache(self) -> None:
+        self._mixed_bit_forward_id += 1
+        self._cached_probs = None
+
+    def sample_gate_probs(
+        self,
+        tau: float,
+        use_hard: bool,
+        use_gumbel: bool,
+        gate_active: bool,
+        training: bool,
+        eval_use_argmax: bool,
+        num_branches: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        alpha = self.mixed_bit_alpha
+        if not training:
+            if eval_use_argmax or use_hard:
+                idx = int(alpha.detach().argmax().item())
+                return F.one_hot(
+                    torch.tensor(idx, device=alpha.device), num_classes=num_branches
+                ).to(dtype=dtype)
+            return F.softmax(alpha.detach() / max(float(tau), 1e-4), dim=0).to(dtype=dtype)
+
+        if (
+            self._mixed_bit_forward_id > 0
+            and self._cached_forward_id == self._mixed_bit_forward_id
+            and self._cached_probs is not None
+            and self._cached_probs.device == alpha.device
+        ):
+            return self._cached_probs.to(dtype=dtype)
+
+        alpha_eff = alpha if gate_active else alpha.detach()
+        ftau = max(float(tau), 1e-4)
+        if use_gumbel:
+            g = -torch.empty_like(alpha_eff).exponential_().clamp_min(1e-12).log()
+            y_soft = F.softmax((alpha_eff + g) / ftau, dim=0)
+            if use_hard:
+                idx = y_soft.detach().argmax()
+                y_hard = F.one_hot(idx, num_classes=num_branches).to(dtype=y_soft.dtype)
+                probs = (y_hard - y_soft).detach() + y_soft
+            else:
+                probs = y_soft
+        else:
+            y_soft = F.softmax(alpha_eff / ftau, dim=0)
+            if use_hard:
+                idx = alpha_eff.detach().argmax()
+                y_hard = F.one_hot(idx, num_classes=num_branches).to(dtype=y_soft.dtype)
+                probs = (y_hard - y_soft).detach() + y_soft
+            else:
+                probs = y_soft
+
+        if self._mixed_bit_forward_id > 0:
+            self._cached_forward_id = self._mixed_bit_forward_id
+            self._cached_probs = probs
+        return probs.to(dtype=dtype)
 
 
 class MultiBitGatedQuantizer(nn.Module):
-    """Wraps candidate-bit quantizer branches with tensor-level continuous/ST-hard gating."""
+    """Wraps candidate-bit quantizer branches with tensor-level continuous/Gumbel-ST/ST-hard gating."""
 
     def __init__(
         self,
@@ -201,11 +273,24 @@ class MultiBitGatedQuantizer(nn.Module):
         self.gate_active: bool = False
         self.tau: float = 1.5
         self.use_hard: bool = False
+        self.use_gumbel: bool = False
         self.frozen_idx: Optional[int] = None
         self.eval_use_argmax: bool = False
 
     def _gate_probs(self, dtype: torch.dtype) -> torch.Tensor:
-        alpha = self._gate_owner.mixed_bit_alpha
+        owner = self._gate_owner
+        if hasattr(owner, "sample_gate_probs"):
+            return owner.sample_gate_probs(
+                tau=self.tau,
+                use_hard=self.use_hard,
+                use_gumbel=self.use_gumbel,
+                gate_active=self.gate_active,
+                training=self.training,
+                eval_use_argmax=self.eval_use_argmax,
+                num_branches=len(self.branches),
+                dtype=dtype,
+            )
+        alpha = owner.mixed_bit_alpha
         if not self.gate_active:
             alpha = alpha.detach()
         if not self.training:
@@ -228,6 +313,9 @@ class MultiBitGatedQuantizer(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.frozen_idx is not None:
             return self.branches[int(self.frozen_idx)](x)
+        if not self.training and (self.eval_use_argmax or self.use_hard):
+            idx = int(self._gate_owner.mixed_bit_alpha.detach().argmax().item())
+            return self.branches[idx](x)
 
         outs = [branch(x) for branch in self.branches]
         probs = self._gate_probs(outs[0].dtype)
@@ -267,15 +355,21 @@ def _discover_block_names(root: nn.Module, runtime_args: Optional[SimpleNamespac
     return sorted(block_set, key=_natural_sort_key)
 
 
-def _collect_block_op96_targets(
-    block: nn.Module, block_name: str
+def _slots_for_granularity(granularity: str) -> Tuple[Tuple[str, str, str], ...]:
+    return OP108_SLOTS if granularity == "op108" else OP96_SLOTS
+
+
+def _collect_block_op_targets(
+    block: nn.Module, block_name: str, granularity: str = "op96"
 ) -> Tuple[Dict[str, List[Tuple[nn.Module, str]]], Dict[str, int], int]:
-    """Collect exact (parent_module, attr_name) quantizer targets & param counts for all 8 slots of one block."""
+    """Collect exact (parent_module, attr_name) quantizer targets & param counts for op96 (8 slots) or op108 (9 slots)."""
     attn = block.attn
     mlp = block.mlp
 
-    targets: Dict[str, List[Tuple[nn.Module, str]]] = {slot: [] for slot, _, _ in OP96_SLOTS}
+    slots = _slots_for_granularity(granularity)
+    targets: Dict[str, List[Tuple[nn.Module, str]]] = {slot: [] for slot, _, _ in slots}
     op_params: Dict[str, int] = {}
+    mm_slot = "attn_mm_a" if granularity == "op108" else "qkv_a"
 
     if hasattr(attn, "qk_quant") or hasattr(attn, "v_quant"):
         for attr in ("qk_quant", "v_quant"):
@@ -292,7 +386,7 @@ def _collect_block_op96_targets(
             targets["qkv_a"].append((qx, "input_quant_fn"))
         for attr in ("quan_a_qkx_fn", "quan_a_v_fn", "quan_a_softmax_fn"):
             if getattr(attn, attr, None) is not None:
-                targets["qkv_a"].append((attn, attr))
+                targets[mm_slot].append((attn, attr))
     elif hasattr(attn, "qkv"):
         for attr in ("statsq_fn", "lsqw_fn"):
             if getattr(attn.qkv, attr, None) is not None:
@@ -302,7 +396,7 @@ def _collect_block_op96_targets(
             targets["qkv_a"].append((attn.qkv, "input_quant_fn"))
         for attr in ("quan_a_q_fn", "quan_a_k_fn", "quan_a_v_fn", "quan_a_softmax_fn"):
             if getattr(attn, attr, None) is not None:
-                targets["qkv_a"].append((attn, attr))
+                targets[mm_slot].append((attn, attr))
     else:
         raise ValueError(f"Unsupported attention module structure in {block_name}.attn: {type(attn).__name__}")
 
@@ -327,19 +421,28 @@ def _collect_block_op96_targets(
     if getattr(mlp.fc2, "input_quant_fn", None) is not None:
         targets["fc2_a"].append((mlp.fc2, "input_quant_fn"))
     op_params["fc2"] = int(mlp.fc2.weight.numel())
+    op_params["attn_mm"] = 0
 
     for slot, items in targets.items():
         if not items:
-            raise ValueError(f"No quantizers found for op96 slot {block_name}.{slot}")
+            raise ValueError(f"No quantizers found for {granularity} slot {block_name}.{slot}")
     return targets, op_params, embed_dim
 
 
-def _build_block_ops_spec(root: nn.Module, block_names: Sequence[str]) -> List[Dict[str, Any]]:
+def _collect_block_op96_targets(
+    block: nn.Module, block_name: str
+) -> Tuple[Dict[str, List[Tuple[nn.Module, str]]], Dict[str, int], int]:
+    return _collect_block_op_targets(block, block_name, granularity="op96")
+
+
+def _build_block_ops_spec(
+    root: nn.Module, block_names: Sequence[str], granularity: str = "op96"
+) -> List[Dict[str, Any]]:
     seq_len = _infer_seq_len(root)
     block_ops: List[Dict[str, Any]] = []
     for b_idx, block_name in enumerate(block_names):
         block = root.get_submodule(block_name)
-        _, op_params, embed_dim = _collect_block_op96_targets(block, block_name)
+        _, op_params, embed_dim = _collect_block_op_targets(block, block_name, granularity=granularity)
         attn_mm_macs = float(2 * seq_len * seq_len * embed_dim)
         ops_info = {}
         for op_name in ("qkv", "proj", "fc1", "fc2"):
@@ -357,13 +460,29 @@ def _build_block_ops_spec(root: nn.Module, block_names: Sequence[str]) -> List[D
                 "embed_dim": embed_dim,
                 "seq_len": seq_len,
                 "attn_mm_macs": attn_mm_macs,
+                "attn_mm_a_gate_name": f"{block_name}.attn_mm_a" if granularity == "op108" else f"{block_name}.qkv_a",
                 "ops": ops_info,
             }
         )
     return block_ops
 
 
-def _install_mixed_bit_gating_op96(model: nn.Module, runtime_args: SimpleNamespace) -> int:
+def _register_mixed_bit_forward_pre_hook(root: nn.Module) -> None:
+    if getattr(root, "_mixed_bit_pre_hook_registered", False):
+        return
+
+    def _pre_hook(mod: nn.Module, _inputs: Tuple[Any, ...]) -> None:
+        for sub in mod.modules():
+            if isinstance(sub, MixedBitGateParam):
+                sub.reset_forward_cache()
+
+    root.register_forward_pre_hook(_pre_hook)
+    root._mixed_bit_pre_hook_registered = True
+
+
+def _install_mixed_bit_gating_op(
+    model: nn.Module, runtime_args: SimpleNamespace, granularity: str = "op96"
+) -> int:
     root = maybe_unwrap_ddp(model)
     base_cand_spec = getattr(runtime_args, "mixed_bit_candidates", "1,2,3")
     w_cand_spec = getattr(runtime_args, "mixed_bit_weight_candidates", None) or base_cand_spec
@@ -382,16 +501,17 @@ def _install_mixed_bit_gating_op96(model: nn.Module, runtime_args: SimpleNamespa
 
     block_names = _discover_block_names(root, runtime_args)
     if not block_names:
-        raise ValueError("No transformer blocks found for op96 mixed-bit gating")
+        raise ValueError(f"No transformer blocks found for {granularity} mixed-bit gating")
 
     seq_len = _infer_seq_len(root)
     installed = 0
     gate_entries: List[Tuple[str, float]] = []
     block_ops: List[Dict[str, Any]] = []
+    slots = _slots_for_granularity(granularity)
 
     for b_idx, block_name in enumerate(block_names):
         block = root.get_submodule(block_name)
-        targets, op_params, embed_dim = _collect_block_op96_targets(block, block_name)
+        targets, op_params, embed_dim = _collect_block_op_targets(block, block_name, granularity=granularity)
         attn_mm_macs = float(2 * seq_len * seq_len * embed_dim)
 
         gate_dict = getattr(block, "mixed_bit_gates", None)
@@ -415,20 +535,24 @@ def _install_mixed_bit_gating_op96(model: nn.Module, runtime_args: SimpleNamespa
                 "embed_dim": embed_dim,
                 "seq_len": seq_len,
                 "attn_mm_macs": attn_mm_macs,
+                "attn_mm_a_gate_name": f"{block_name}.attn_mm_a" if granularity == "op108" else f"{block_name}.qkv_a",
                 "ops": ops_info,
             }
         )
 
-        for slot, op_name, role in OP96_SLOTS:
+        for slot, op_name, role in slots:
             is_weight = role == "weight"
             cand_bits = w_cand_bits if is_weight else a_cand_bits
             eff_bits = w_eff_bits if is_weight else a_eff_bits
             labels = w_labels if is_weight else a_labels
             init_logits = w_init if is_weight else a_init
             gate_name = f"{block_name}.{slot}"
-            params = float(op_params[op_name])
+            params = float(op_params.get(op_name, 0))
             lin_macs = float(seq_len) * params
-            mm_macs = attn_mm_macs if slot == "qkv_a" else 0.0
+            if granularity == "op108":
+                mm_macs = attn_mm_macs if slot == "attn_mm_a" else 0.0
+            else:
+                mm_macs = attn_mm_macs if slot == "qkv_a" else 0.0
 
             if slot not in gate_dict:
                 gate_dict[slot] = MixedBitGateParam(
@@ -446,7 +570,7 @@ def _install_mixed_bit_gating_op96(model: nn.Module, runtime_args: SimpleNamespa
                     labels=labels,
                 )
             owner = gate_dict[slot]
-            gate_entries.append((gate_name, params))
+            gate_entries.append((gate_name, params if params > 0 else mm_macs))
 
             for parent_mod, attr in targets[slot]:
                 orig_q = getattr(parent_mod, attr, None)
@@ -461,12 +585,13 @@ def _install_mixed_bit_gating_op96(model: nn.Module, runtime_args: SimpleNamespa
             if type(sub_mod).__name__ in SUPPORTED_QUANT_CLASSES:
                 if ".branches." not in sub_name:
                     raise RuntimeError(
-                        f"Unwrapped quantizer {block_name}: {sub_name} ({type(sub_mod).__name__}) in op96 mode"
+                        f"Unwrapped quantizer {block_name}: {sub_name} ({type(sub_mod).__name__}) in {granularity} mode"
                     )
 
-    root._mixed_bit_granularity = "op96"
+    _register_mixed_bit_forward_pre_hook(root)
+    root._mixed_bit_granularity = granularity
     root._mixed_bit_block_ops = block_ops
-    runtime_args._mixed_bit_granularity = "op96"
+    runtime_args._mixed_bit_granularity = granularity
     runtime_args._mixed_bit_block_ops = block_ops
     runtime_args._mixed_bit_candidate_bits = w_cand_bits
     runtime_args._mixed_bit_effective_bits = w_eff_bits
@@ -478,14 +603,22 @@ def _install_mixed_bit_gating_op96(model: nn.Module, runtime_args: SimpleNamespa
     return installed
 
 
+def _install_mixed_bit_gating_op96(model: nn.Module, runtime_args: SimpleNamespace) -> int:
+    return _install_mixed_bit_gating_op(model, runtime_args, granularity="op96")
+
+
 def install_mixed_bit_gating(model: nn.Module, runtime_args: SimpleNamespace) -> int:
     if not bool(getattr(runtime_args, "mixed_bit_gate_enable", False)):
         return 0
     granularity = str(getattr(runtime_args, "mixed_bit_granularity", "submodule")).strip().lower()
     if granularity in {"op96", "op", "operator", "96"}:
-        return _install_mixed_bit_gating_op96(model, runtime_args)
+        return _install_mixed_bit_gating_op(model, runtime_args, granularity="op96")
+    if granularity in {"op108", "108"}:
+        return _install_mixed_bit_gating_op(model, runtime_args, granularity="op108")
     if granularity != "submodule":
-        raise ValueError(f"Unsupported mixed_bit_granularity: {granularity!r} (expected 'submodule' or 'op96')")
+        raise ValueError(
+            f"Unsupported mixed_bit_granularity: {granularity!r} (expected 'submodule', 'op96', or 'op108')"
+        )
 
     root = maybe_unwrap_ddp(model)
     cand_bits, eff_bits, bit_labels = parse_candidate_bits(getattr(runtime_args, "mixed_bit_candidates", None))
@@ -543,6 +676,7 @@ def install_mixed_bit_gating(model: nn.Module, runtime_args: SimpleNamespace) ->
 def evaluate_op96_bits_metrics(
     block_ops: Sequence[Dict[str, Any]],
     bits_by_gate: Dict[str, float],
+    bits_sq_by_gate: Optional[Dict[str, float]] = None,
 ) -> Dict[str, float]:
     """Compute exact Full-Block BitOPs, Linear BitOPs, W_avg, A_avg_mac, A_avg_lin from gate effective bits."""
     lin_bitops = 0.0
@@ -559,10 +693,12 @@ def evaluate_op96_bits_metrics(
     for blk in block_ops:
         mm_macs = float(blk["attn_mm_macs"])
         ops = blk["ops"]
-        b_qkv_a = float(bits_by_gate[ops["qkv"]["a_gate_name"]])
-        mm_bitops += mm_macs * (b_qkv_a * b_qkv_a)
+        mm_gate = blk.get("attn_mm_a_gate_name", ops["qkv"]["a_gate_name"])
+        b_mm_a = float(bits_by_gate[mm_gate])
+        b_mm_a_sq = float(bits_sq_by_gate[mm_gate]) if bits_sq_by_gate is not None else (b_mm_a * b_mm_a)
+        mm_bitops += mm_macs * b_mm_a_sq
         mm_macs_total += mm_macs
-        a_mac_num += mm_macs * b_qkv_a
+        a_mac_num += mm_macs * b_mm_a
         a_mac_den += mm_macs
 
         for info in ops.values():
@@ -615,7 +751,11 @@ def apply_static_op_bit_profile(
         raise ValueError("op96 bit profile JSON must contain a dict of gate_name -> bit")
 
     block_names = _discover_block_names(root, runtime_args)
-    block_ops = _build_block_ops_spec(root, block_names)
+    granularity = str(payload.get("granularity", "")).strip().lower()
+    if granularity not in {"op96", "op108"}:
+        granularity = "op108" if any(k.endswith(".attn_mm_a") for k in raw_bits.keys()) else "op96"
+    block_ops = _build_block_ops_spec(root, block_names, granularity=granularity)
+    slots = _slots_for_granularity(granularity)
     replaced = 0
     bits_eff_map: Dict[str, float] = {}
     w_counts: Dict[str, int] = {}
@@ -624,11 +764,11 @@ def apply_static_op_bit_profile(
     for blk in block_ops:
         block_name = blk["block_name"]
         block = root.get_submodule(block_name)
-        targets, _, _ = _collect_block_op96_targets(block, block_name)
-        for slot, _, role in OP96_SLOTS:
+        targets, _, _ = _collect_block_op_targets(block, block_name, granularity=granularity)
+        for slot, _, role in slots:
             gate_name = f"{block_name}.{slot}"
             if gate_name not in raw_bits:
-                raise KeyError(f"Missing gate {gate_name!r} in static op96 bit profile")
+                raise KeyError(f"Missing gate {gate_name!r} in static {granularity} bit profile")
             val = raw_bits[gate_name]
             bit_int = 0 if str(val).strip().upper() == "T" else int(val)
             bits_eff_map[gate_name] = bit_to_effective(bit_int)
@@ -665,9 +805,13 @@ def iter_gate_owners(model: nn.Module) -> List[Tuple[str, nn.Module]]:
     return owners
 
 
-def is_op96_model(model: nn.Module) -> bool:
+def get_mixed_bit_granularity(model: nn.Module) -> str:
     root = maybe_unwrap_ddp(model)
-    return str(getattr(root, "_mixed_bit_granularity", "submodule")) == "op96"
+    return str(getattr(root, "_mixed_bit_granularity", "submodule"))
+
+
+def is_op96_model(model: nn.Module) -> bool:
+    return get_mixed_bit_granularity(model) in {"op96", "op108"}
 
 
 def is_mixed_bit_gate_parameter(name: str) -> bool:
@@ -697,13 +841,20 @@ def mixed_bit_schedule_for_step(
     tau_end = float(getattr(runtime_args, "mixed_bit_tau_end", 0.25))
     tau_mode = str(getattr(runtime_args, "mixed_bit_tau_anneal_mode", "linear")).strip().lower()
     ent_max = float(getattr(runtime_args, "mixed_bit_entropy_weight", 0.0))
+    ent_start_cfg = float(getattr(runtime_args, "mixed_bit_entropy_start_epoch", -1.0))
+    ent_start = float(search_start) if ent_start_cfg < 0.0 else ent_start_cfg
+    use_gumbel = bool(getattr(runtime_args, "mixed_bit_use_gumbel", False))
+    warmup_hard = bool(getattr(runtime_args, "mixed_bit_warmup_hard", False))
+    eval_argmax_cfg = bool(getattr(runtime_args, "mixed_bit_eval_argmax", False))
 
     pos = float(epoch) + min(1.0, max(0.0, float(batch_fraction)))
     if pos < float(search_start):
         return {
             "phase": "warmup",
             "gate_active": False,
-            "use_hard": False,
+            "use_hard": warmup_hard,
+            "use_gumbel": use_gumbel and warmup_hard,
+            "eval_use_argmax": eval_argmax_cfg or warmup_hard,
             "tau": tau_start,
             "bit_weight": 0.0,
             "entropy_weight": 0.0,
@@ -714,10 +865,35 @@ def mixed_bit_schedule_for_step(
             "phase": "frozen",
             "gate_active": False,
             "use_hard": True,
+            "use_gumbel": False,
+            "eval_use_argmax": True,
             "tau": tau_end,
             "bit_weight": 0.0,
             "entropy_weight": 0.0,
             "should_freeze": True,
+        }
+
+    # Zero-cheating single-path Gumbel-ST mode from step 0 of search
+    if use_gumbel and hard_start <= search_start:
+        span = max(1e-6, float(freeze_epoch - search_start))
+        prog = (pos - float(search_start)) / span
+        ramp_prog = (pos - float(search_start)) / ramp_epochs
+        ent_prog = (
+            0.0
+            if pos < ent_start
+            else (pos - ent_start) / max(1e-6, float(freeze_epoch) - ent_start)
+        )
+        return {
+            "phase": "gumbel_st_hard",
+            "gate_active": True,
+            "use_hard": True,
+            "use_gumbel": True,
+            "use_hard_budget": bool(getattr(runtime_args, "mixed_bit_hard_budget", False)),
+            "eval_use_argmax": True,
+            "tau": _anneal_value(tau_start, tau_end, prog, mode=tau_mode),
+            "bit_weight": _anneal_value(0.0, max_bit_weight, ramp_prog, mode="linear"),
+            "entropy_weight": _anneal_value(0.0, ent_max, ent_prog, mode="linear"),
+            "should_freeze": False,
         }
 
     # Pure smooth continuous mode when hard_start >= freeze_epoch
@@ -725,14 +901,21 @@ def mixed_bit_schedule_for_step(
         span = max(1e-6, float(freeze_epoch - search_start))
         prog = (pos - float(search_start)) / span
         ramp_prog = (pos - float(search_start)) / ramp_epochs
+        ent_prog = (
+            0.0
+            if pos < ent_start
+            else (pos - ent_start) / max(1e-6, float(freeze_epoch) - ent_start)
+        )
         return {
             "phase": "soft",
             "gate_active": True,
             "use_hard": False,
+            "use_gumbel": use_gumbel,
             "use_hard_budget": False,
+            "eval_use_argmax": eval_argmax_cfg,
             "tau": _anneal_value(tau_start, tau_end, prog, mode=tau_mode),
             "bit_weight": _anneal_value(0.0, max_bit_weight, ramp_prog, mode="linear"),
-            "entropy_weight": _anneal_value(0.0, ent_max, prog, mode="linear"),
+            "entropy_weight": _anneal_value(0.0, ent_max, ent_prog, mode="linear"),
             "should_freeze": False,
         }
 
@@ -744,7 +927,9 @@ def mixed_bit_schedule_for_step(
             "phase": "soft",
             "gate_active": True,
             "use_hard": False,
+            "use_gumbel": use_gumbel,
             "use_hard_budget": False,
+            "eval_use_argmax": eval_argmax_cfg,
             "tau": _anneal_value(tau_start, tau_mid, soft_prog, mode=tau_mode),
             "bit_weight": _anneal_value(0.0, max_bit_weight, ramp_prog, mode="linear"),
             "entropy_weight": _anneal_value(0.0, ent_max, soft_prog, mode="linear"),
@@ -757,7 +942,9 @@ def mixed_bit_schedule_for_step(
         "phase": "st_hard",
         "gate_active": True,
         "use_hard": True,
+        "use_gumbel": use_gumbel,
         "use_hard_budget": bool(getattr(runtime_args, "mixed_bit_hard_budget", True)),
+        "eval_use_argmax": True,
         "tau": _anneal_value(tau_mid, tau_end, hard_prog, mode=tau_mode),
         "bit_weight": max_bit_weight,
         "entropy_weight": ent_max,
@@ -777,6 +964,7 @@ def apply_mixed_bit_schedule_to_model(
     tau: float,
     use_hard: bool,
     eval_use_argmax: bool = False,
+    use_gumbel: bool = False,
 ) -> None:
     root = maybe_unwrap_ddp(model)
     for mod in root.modules():
@@ -784,6 +972,7 @@ def apply_mixed_bit_schedule_to_model(
             mod.gate_active = bool(gate_active)
             mod.tau = float(tau)
             mod.use_hard = bool(use_hard)
+            mod.use_gumbel = bool(use_gumbel)
             mod.eval_use_argmax = bool(eval_use_argmax)
 
 
@@ -814,22 +1003,29 @@ def _op96_expected_bits_tensors(
     device = first_owner.mixed_bit_alpha.device
     inv_tau = 1.0 / max(float(tau), 1e-4)
 
-    eff_cache: Dict[Tuple[float, ...], torch.Tensor] = {}
+    eff_cache: Dict[Tuple[float, ...], Tuple[torch.Tensor, torch.Tensor]] = {}
     soft_bits: Dict[str, torch.Tensor] = {}
+    soft_bits_sq: Dict[str, torch.Tensor] = {}
     budget_bits: Dict[str, torch.Tensor] = {}
+    budget_bits_sq: Dict[str, torch.Tensor] = {}
     hard_bits: Dict[str, float] = {}
     ent_sum = torch.zeros((), device=device, dtype=torch.float32)
 
     for name, owner in owners_map.items():
         eff_tuple = tuple(getattr(owner, "_mixed_bit_effective_bits", EFFECTIVE_BITS))
-        eff_t = eff_cache.get(eff_tuple)
-        if eff_t is None:
+        cached = eff_cache.get(eff_tuple)
+        if cached is None:
             eff_t = torch.tensor(eff_tuple, device=device, dtype=torch.float32)
-            eff_cache[eff_tuple] = eff_t
+            eff_sq_t = eff_t * eff_t
+            cached = (eff_t, eff_sq_t)
+            eff_cache[eff_tuple] = cached
+        eff_t, eff_sq_t = cached
         alpha = owner.mixed_bit_alpha
         y_soft = F.softmax(alpha * inv_tau, dim=0)
         sb = (y_soft * eff_t).sum()
+        sb_sq = (y_soft * eff_sq_t).sum()
         soft_bits[name] = sb
+        soft_bits_sq[name] = sb_sq
 
         # Normalized Shannon entropy in [0, 1]
         log_k = math.log(max(2, len(eff_tuple)))
@@ -842,12 +1038,16 @@ def _op96_expected_bits_tensors(
             y_hard = F.one_hot(alpha.detach().argmax(), num_classes=len(eff_tuple)).to(dtype=y_soft.dtype)
             bp = (y_hard - y_soft).detach() + y_soft
             budget_bits[name] = (bp * eff_t).sum()
+            budget_bits_sq[name] = (bp * eff_sq_t).sum()
         else:
             budget_bits[name] = sb
+            budget_bits_sq[name] = sb_sq
 
     mean_norm_ent = ent_sum / float(max(1, len(owners_map)))
 
-    def aggregate(bits_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    def aggregate(
+        bits_dict: Dict[str, torch.Tensor], bits_sq_dict: Dict[str, torch.Tensor]
+    ) -> Dict[str, torch.Tensor]:
         lin_bitops = torch.zeros((), device=device, dtype=torch.float32)
         mm_bitops = torch.zeros((), device=device, dtype=torch.float32)
         w_num = torch.zeros((), device=device, dtype=torch.float32)
@@ -862,10 +1062,12 @@ def _op96_expected_bits_tensors(
         for blk in block_ops:
             mm_macs = float(blk["attn_mm_macs"])
             ops = blk["ops"]
-            b_qkv_a = bits_dict[ops["qkv"]["a_gate_name"]]
-            mm_bitops = mm_bitops + mm_macs * (b_qkv_a * b_qkv_a)
+            mm_gate = blk.get("attn_mm_a_gate_name", ops["qkv"]["a_gate_name"])
+            b_mm_a = bits_dict[mm_gate]
+            # Exact E[b_a^2] instead of (E[b_a])^2 (eliminates Jensen underestimation gap)
+            mm_bitops = mm_bitops + mm_macs * bits_sq_dict[mm_gate]
             mm_macs_total += mm_macs
-            a_mac_num = a_mac_num + mm_macs * b_qkv_a
+            a_mac_num = a_mac_num + mm_macs * b_mm_a
             a_mac_den += mm_macs
             for info in ops.values():
                 p = float(info["params"])
@@ -891,8 +1093,8 @@ def _op96_expected_bits_tensors(
             "a_avg_lin": a_lin_num / max(1e-8, a_lin_den),
         }
 
-    soft_agg = aggregate(soft_bits)
-    budget_agg = aggregate(budget_bits) if use_hard else soft_agg
+    soft_agg = aggregate(soft_bits, soft_bits_sq)
+    budget_agg = aggregate(budget_bits, budget_bits_sq) if use_hard else soft_agg
     hard_metrics = evaluate_op96_bits_metrics(block_ops, hard_bits)
     return soft_agg, budget_agg, hard_metrics, mean_norm_ent
 
@@ -927,26 +1129,58 @@ def compute_mixed_bit_budget_loss_detailed(
 
         eff_t_bitops = max(1e-4, target_bitops - margin)
         eff_t_w = max(1e-4, target_wbits * (1.0 - margin))
-        eff_t_a = max(1e-4, target_abits * (1.0 - margin))
+        enforce_a_cap = target_abits > 0.0
+        eff_t_a = max(1e-4, target_abits * (1.0 - margin)) if enforce_a_cap else 0.0
+        budget_mode = str(getattr(runtime_args, "mixed_bit_budget_mode", "quad")).strip().lower()
 
         def _quad_penalty(agg: Dict[str, torch.Tensor]) -> torch.Tensor:
             r_full = F.relu((agg["full_bitops_ratio"] - eff_t_bitops) / eff_t_bitops)
             r_lin = F.relu((agg["lin_bitops_ratio"] - eff_t_bitops) / eff_t_bitops)
             r_w = F.relu((agg["w_avg"] - eff_t_w) / eff_t_w)
-            r_amac = F.relu((agg["a_avg_mac"] - eff_t_a) / eff_t_a)
-            r_alin = F.relu((agg["a_avg_lin"] - eff_t_a) / eff_t_a)
-            pen = 50.0 * (r_full * r_full + r_lin * r_lin + r_w * r_w + r_amac * r_amac + r_alin * r_alin)
+            sq_sum = r_full * r_full + r_lin * r_lin + r_w * r_w
+            if enforce_a_cap:
+                r_amac = F.relu((agg["a_avg_mac"] - eff_t_a) / eff_t_a)
+                r_alin = F.relu((agg["a_avg_lin"] - eff_t_a) / eff_t_a)
+                sq_sum = sq_sum + r_amac * r_amac + r_alin * r_alin
+            pen = 50.0 * sq_sum
             if floor_bitops > 0.0:
                 r_lo = F.relu((floor_bitops - agg["full_bitops_ratio"]) / floor_bitops)
                 pen = pen + 25.0 * (r_lo * r_lo)
             if floor_bits > 0.0:
                 rw_lo = F.relu((floor_bits - agg["w_avg"]) / floor_bits)
-                ra_lo = F.relu((floor_bits - agg["a_avg_mac"]) / floor_bits)
+                ra_lo = F.relu((floor_bits - agg["a_avg_mac"]) / floor_bits) if enforce_a_cap else torch.zeros_like(rw_lo)
                 pen = pen + 25.0 * (rw_lo * rw_lo + ra_lo * ra_lo)
             return pen
 
+        dual_state = getattr(runtime_args, "_mixed_bit_dual_state", None)
+        if not isinstance(dual_state, dict):
+            dual_state = {"full": 0.0, "lin": 0.0, "w": 0.0, "a_mac": 0.0, "a_lin": 0.0}
+            runtime_args._mixed_bit_dual_state = dual_state
+
         if float(bit_weight) <= 0.0:
             budget_loss = torch.zeros_like(soft_agg["full_bitops_ratio"])
+        elif budget_mode == "primal_dual":
+            rho = float(getattr(runtime_args, "mixed_bit_dual_rho", 20.0))
+            g_full = (soft_agg["full_bitops_ratio"] - eff_t_bitops) / eff_t_bitops
+            g_lin = (soft_agg["lin_bitops_ratio"] - eff_t_bitops) / eff_t_bitops
+            g_w = (soft_agg["w_avg"] - eff_t_w) / eff_t_w
+            pd = (
+                float(dual_state["full"]) * g_full + 0.5 * rho * F.relu(g_full).pow(2)
+                + float(dual_state["lin"]) * g_lin + 0.5 * rho * F.relu(g_lin).pow(2)
+                + float(dual_state["w"]) * g_w + 0.5 * rho * F.relu(g_w).pow(2)
+            )
+            if enforce_a_cap:
+                g_amac = (soft_agg["a_avg_mac"] - eff_t_a) / eff_t_a
+                g_alin = (soft_agg["a_avg_lin"] - eff_t_a) / eff_t_a
+                pd = (
+                    pd
+                    + float(dual_state["a_mac"]) * g_amac + 0.5 * rho * F.relu(g_amac).pow(2)
+                    + float(dual_state["a_lin"]) * g_alin + 0.5 * rho * F.relu(g_alin).pow(2)
+                )
+            if floor_bitops > 0.0:
+                r_lo = F.relu((floor_bitops - soft_agg["full_bitops_ratio"]) / floor_bitops)
+                pd = pd + 0.5 * rho * (r_lo * r_lo)
+            budget_loss = float(bit_weight) * pd
         elif use_hard:
             budget_loss = float(bit_weight) * (0.5 * _quad_penalty(budget_agg) + 0.5 * _quad_penalty(soft_agg))
         else:
@@ -978,6 +1212,9 @@ def compute_mixed_bit_budget_loss_detailed(
             "gate_entropy": float(mean_ent.detach().item()),
             "budget_loss": float(budget_loss.detach().item()),
             "entropy_loss": float(ent_loss.detach().item()),
+            "lam_full": float(dual_state["full"]),
+            "lam_lin": float(dual_state["lin"]),
+            "lam_w": float(dual_state["w"]),
         }
         return total_loss, metrics
 
@@ -1034,6 +1271,67 @@ def compute_mixed_bit_budget_loss(
         model, runtime_args, tau=tau, bit_weight=bit_weight, use_hard=use_hard
     )
     return loss, float(metrics["soft_mean_bits"]), float(metrics["hard_mean_bits"])
+
+
+@torch.no_grad()
+def update_mixed_bit_dual_multipliers(
+    model: nn.Module,
+    runtime_args: SimpleNamespace,
+    tau: float,
+) -> Dict[str, float]:
+    """Online Primal-Dual ascent step aligning BOTH expected and discrete argmax BitOPs to strict targets."""
+    budget_mode = str(getattr(runtime_args, "mixed_bit_budget_mode", "quad")).strip().lower()
+    if budget_mode != "primal_dual" or not is_op96_model(model):
+        return {}
+    owners = iter_gate_owners(model)
+    if not owners:
+        return {}
+    root = maybe_unwrap_ddp(model)
+    block_ops = getattr(root, "_mixed_bit_block_ops", None) or getattr(runtime_args, "_mixed_bit_block_ops", None)
+    soft_agg, _, hard_m, _ = _op96_expected_bits_tensors(dict(owners), block_ops, tau=tau, use_hard=False)
+
+    target_bitops = float(getattr(runtime_args, "mixed_bit_target_bitops", 1.0))
+    target_wbits = float(getattr(runtime_args, "mixed_bit_target_wbits", getattr(runtime_args, "mixed_bit_target_bits", 2.0)))
+    target_abits = float(getattr(runtime_args, "mixed_bit_target_abits", getattr(runtime_args, "mixed_bit_target_bits", 2.0)))
+    margin = float(getattr(runtime_args, "mixed_bit_budget_margin", 0.002))
+    eff_t_bitops = max(1e-4, target_bitops - margin)
+    eff_t_w = max(1e-4, target_wbits * (1.0 - margin))
+    enforce_a_cap = target_abits > 0.0
+    eff_t_a = max(1e-4, target_abits * (1.0 - margin)) if enforce_a_cap else 0.0
+
+    dual_lr = float(getattr(runtime_args, "mixed_bit_dual_lr", 0.05))
+    dual_max = float(getattr(runtime_args, "mixed_bit_dual_max", 30.0))
+
+    dual = getattr(runtime_args, "_mixed_bit_dual_state", None)
+    if not isinstance(dual, dict):
+        dual = {"full": 0.0, "lin": 0.0, "w": 0.0, "a_mac": 0.0, "a_lin": 0.0}
+        runtime_args._mixed_bit_dual_state = dual
+
+    v_full = 0.5 * ((float(soft_agg["full_bitops_ratio"].item()) - eff_t_bitops) / eff_t_bitops) + 0.5 * (
+        (float(hard_m["full_bitops_ratio"]) - eff_t_bitops) / eff_t_bitops
+    )
+    v_lin = 0.5 * ((float(soft_agg["lin_bitops_ratio"].item()) - eff_t_bitops) / eff_t_bitops) + 0.5 * (
+        (float(hard_m["lin_bitops_ratio"]) - eff_t_bitops) / eff_t_bitops
+    )
+    v_w = 0.5 * ((float(soft_agg["w_avg"].item()) - eff_t_w) / eff_t_w) + 0.5 * (
+        (float(hard_m["w_avg"]) - eff_t_w) / eff_t_w
+    )
+    dual["full"] = min(dual_max, max(0.0, float(dual["full"]) + dual_lr * v_full))
+    dual["lin"] = min(dual_max, max(0.0, float(dual["lin"]) + dual_lr * v_lin))
+    dual["w"] = min(dual_max, max(0.0, float(dual["w"]) + dual_lr * v_w))
+    if enforce_a_cap:
+        v_amac = 0.5 * ((float(soft_agg["a_avg_mac"].item()) - eff_t_a) / eff_t_a) + 0.5 * (
+            (float(hard_m["a_avg_mac"]) - eff_t_a) / eff_t_a
+        )
+        v_alin = 0.5 * ((float(soft_agg["a_avg_lin"].item()) - eff_t_a) / eff_t_a) + 0.5 * (
+            (float(hard_m["a_avg_lin"]) - eff_t_a) / eff_t_a
+        )
+        dual["a_mac"] = min(dual_max, max(0.0, float(dual["a_mac"]) + dual_lr * v_amac))
+        dual["a_lin"] = min(dual_max, max(0.0, float(dual["a_lin"]) + dual_lr * v_alin))
+    else:
+        dual["a_mac"] = 0.0
+        dual["a_lin"] = 0.0
+    return dict(dual)
 
 
 def _exact_budget_round_choices(
@@ -1102,23 +1400,28 @@ def _exact_triple_budget_round_choices(
         bits_map = {n: float(eff_lists[i][ch[i]]) for i, n in enumerate(names)}
         return evaluate_op96_bits_metrics(block_ops, bits_map)
 
+    enforce_a_cap = float(target_abits) > 0.0
+
     def total_violation(m: Dict[str, float]) -> float:
-        return (
+        v = (
             max(0.0, (m["full_bitops_ratio"] - (target_bitops - eps)) / max(target_bitops, 1e-6))
             + max(0.0, (m["lin_bitops_ratio"] - (target_bitops - eps)) / max(target_bitops, 1e-6))
             + max(0.0, (m["w_avg"] - (target_wbits - eps)) / max(target_wbits, 1e-6))
-            + max(0.0, (m["a_avg_mac"] - (target_abits - eps)) / max(target_abits, 1e-6))
-            + max(0.0, (m["a_avg_lin"] - (target_abits - eps)) / max(target_abits, 1e-6))
         )
+        if enforce_a_cap:
+            v += max(0.0, (m["a_avg_mac"] - (target_abits - eps)) / max(target_abits, 1e-6))
+            v += max(0.0, (m["a_avg_lin"] - (target_abits - eps)) / max(target_abits, 1e-6))
+        return v
 
     def is_feasible(m: Dict[str, float]) -> bool:
-        return (
+        ok = (
             m["full_bitops_ratio"] <= target_bitops - eps
             and m["lin_bitops_ratio"] <= target_bitops - eps
             and m["w_avg"] <= target_wbits - eps
-            and m["a_avg_mac"] <= target_abits - eps
-            and m["a_avg_lin"] <= target_abits - eps
         )
+        if enforce_a_cap:
+            ok = ok and m["a_avg_mac"] <= target_abits - eps and m["a_avg_lin"] <= target_abits - eps
+        return ok
 
     cur_m = eval_choices(choices)
     cur_viol = total_violation(cur_m)
@@ -1275,7 +1578,7 @@ def freeze_mixed_bit_gate(
             out_path = Path(str(output_dir)) / "frozen_op_bit_profile.json"
             out_path.parent.mkdir(parents=True, exist_ok=True)
             profile_payload = {
-                "granularity": "op96",
+                "granularity": get_mixed_bit_granularity(model),
                 "num_gates": len(owners),
                 "projection_adjusted_gates": n_changed,
                 "metrics": frozen_metrics,
@@ -1316,6 +1619,7 @@ def summarize_mixed_bit_gate(model: nn.Module, tau: float) -> Dict[str, object]:
         block_ops = getattr(root, "_mixed_bit_block_ops", None)
         inv_tau = 1.0 / max(float(tau), 1e-4)
         soft_bits_f: Dict[str, float] = {}
+        soft_bits_sq_f: Dict[str, float] = {}
         hard_bits_f: Dict[str, float] = {}
         hard_labels: Dict[str, str] = {}
         w_counts: Dict[str, int] = {}
@@ -1336,8 +1640,10 @@ def summarize_mixed_bit_gate(model: nn.Module, tau: float) -> Dict[str, object]:
             hard_idx = frozen_by_owner.get(name, int(alpha.argmax().item()))
             if name in frozen_by_owner:
                 soft_bits_f[name] = float(eff_bits[hard_idx])
+                soft_bits_sq_f[name] = float(eff_bits[hard_idx]) ** 2
             else:
                 soft_bits_f[name] = sum(float(probs[i].item()) * float(eff_bits[i]) for i in range(len(eff_bits)))
+                soft_bits_sq_f[name] = sum(float(probs[i].item()) * (float(eff_bits[i]) ** 2) for i in range(len(eff_bits)))
             hard_bits_f[name] = float(eff_bits[hard_idx])
             lbl = str(labels[hard_idx])
             hard_labels[name] = lbl
@@ -1347,21 +1653,29 @@ def summarize_mixed_bit_gate(model: nn.Module, tau: float) -> Dict[str, object]:
             else:
                 a_counts[lbl] = a_counts.get(lbl, 0) + 1
 
-        soft_m = evaluate_op96_bits_metrics(block_ops, soft_bits_f)
+        soft_m = evaluate_op96_bits_metrics(block_ops, soft_bits_f, bits_sq_by_gate=soft_bits_sq_f)
         hard_m = evaluate_op96_bits_metrics(block_ops, hard_bits_f)
         margins_sorted = sorted(margins)
         med_margin = margins_sorted[len(margins_sorted) // 2] if margins_sorted else 0.0
         mean_ent = sum(ent_vals) / max(1, len(ent_vals))
+        gran = get_mixed_bit_granularity(model)
         blk_tokens = []
+        attn_mm_counts: Dict[str, int] = {}
         for blk in block_ops:
             b_idx = blk["block_idx"]
             bn = blk["block_name"]
             parts = []
             for op in ("qkv", "proj", "fc1", "fc2"):
                 parts.append(f"{op}:{hard_labels[f'{bn}.{op}_w']}/{hard_labels[f'{bn}.{op}_a']}")
+                if op == "qkv" and gran == "op108":
+                    mm_lbl = hard_labels[f"{bn}.attn_mm_a"]
+                    parts.append(f"mm:{mm_lbl}")
+                    attn_mm_counts[mm_lbl] = attn_mm_counts.get(mm_lbl, 0) + 1
             blk_tokens.append(f"b{b_idx}[" + ",".join(parts) + "]")
         return {
-            "granularity": "op96",
+            "granularity": gran,
+            "num_gates": len(owners),
+            "attn_mm_a_counts": attn_mm_counts,
             "soft_mean_bits": soft_m["mean_bits"],
             "hard_mean_bits": hard_m["mean_bits"],
             "soft_full_bitops_ratio": soft_m["full_bitops_ratio"],

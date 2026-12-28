@@ -2876,6 +2876,14 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
     defaults["mixed_bit_budget_floor_bitops"] = float(os.environ.get("MIXED_BIT_BUDGET_FLOOR_BITOPS", "0.0"))
     defaults["mixed_bit_budget_floor_bits"] = float(os.environ.get("MIXED_BIT_BUDGET_FLOOR_BITS", "0.0"))
     defaults["mixed_bit_step_anneal"] = os.environ.get("MIXED_BIT_STEP_ANNEAL", "0") == "1"
+    defaults["mixed_bit_use_gumbel"] = os.environ.get("MIXED_BIT_USE_GUMBEL", "0") == "1"
+    defaults["mixed_bit_warmup_hard"] = os.environ.get("MIXED_BIT_WARMUP_HARD", "0") == "1"
+    defaults["mixed_bit_eval_argmax"] = os.environ.get("MIXED_BIT_EVAL_ARGMAX", "0") == "1"
+    defaults["mixed_bit_budget_mode"] = os.environ.get("MIXED_BIT_BUDGET_MODE", "quad").strip().lower()
+    defaults["mixed_bit_dual_lr"] = float(os.environ.get("MIXED_BIT_DUAL_LR", "0.05"))
+    defaults["mixed_bit_dual_max"] = float(os.environ.get("MIXED_BIT_DUAL_MAX", "30.0"))
+    defaults["mixed_bit_dual_rho"] = float(os.environ.get("MIXED_BIT_DUAL_RHO", "20.0"))
+    defaults["mixed_bit_entropy_start_epoch"] = float(os.environ.get("MIXED_BIT_ENTROPY_START_EPOCH", "-1.0"))
     if defaults["staircase_aux"] not in {"none", "rank", "kl"}:
         raise ValueError(f"STAIRCASE_AUX must be none/rank/kl, got {defaults['staircase_aux']!r}")
     if len(defaults["staircase_stage_epochs"]) != 3:
@@ -7910,6 +7918,7 @@ def train_one_epoch_ofq(epoch: int, model: nn.Module, loader, optimizer: torch.o
             runtime_args._mixed_bit_active_tau = float(_mbg_step["tau"])
             runtime_args._mixed_bit_active_bit_weight = float(_mbg_step["bit_weight"])
             runtime_args._mixed_bit_active_entropy_weight = float(_mbg_step.get("entropy_weight", 0.0))
+            runtime_args._mixed_bit_active_gate_active = bool(_mbg_step.get("gate_active", False))
             update_model_gate_tau(model, float(_mbg_step["tau"]))
         update_step = ((batch_idx + 1) % accum_steps == 0) or last_batch
         aoq_schedule = getattr(runtime_args, "aoq_explore_update_schedule", None) or []
@@ -8792,6 +8801,7 @@ def train_one_epoch_ofq(epoch: int, model: nn.Module, loader, optimizer: torch.o
                             f"w_avg={mbg_m['soft_w_avg']:.4f}/{mbg_m['hard_w_avg']:.4f} "
                             f"a_mac={mbg_m['soft_a_avg_mac']:.4f}/{mbg_m['hard_a_avg_mac']:.4f} "
                             f"a_lin={mbg_m['hard_a_avg_lin']:.4f} "
+                            f"lam=({mbg_m.get('lam_full', 0.0):.2f},{mbg_m.get('lam_lin', 0.0):.2f},{mbg_m.get('lam_w', 0.0):.2f}) "
                             f"bit_loss={float(mbg_loss.detach().item()):.5f}",
                             flush=True,
                         )
@@ -8915,6 +8925,19 @@ def train_one_epoch_ofq(epoch: int, model: nn.Module, loader, optimizer: torch.o
                 runtime_args.lsq_scale_floor,
                 runtime_args.lsq_scale_floor_target,
             )
+            if (
+                bool(getattr(runtime_args, "mixed_bit_gate_enable", False))
+                and not bool(getattr(runtime_args, "_mixed_bit_frozen", False))
+                and bool(getattr(runtime_args, "_mixed_bit_active_gate_active", False))
+                and str(getattr(runtime_args, "mixed_bit_budget_mode", "quad")).strip().lower() == "primal_dual"
+            ):
+                from mixed_bit_gating import update_mixed_bit_dual_multipliers
+
+                update_mixed_bit_dual_multipliers(
+                    model,
+                    runtime_args,
+                    tau=float(getattr(runtime_args, "_mixed_bit_active_tau", 1.0)),
+                )
             local_update_count += 1
             runtime_args._global_train_update += 1
             if (
@@ -9999,6 +10022,7 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                 runtime_args._mixed_bit_active_bit_weight = float(mbg_sched["bit_weight"])
                 runtime_args._mixed_bit_active_entropy_weight = float(mbg_sched.get("entropy_weight", 0.0))
                 runtime_args._mixed_bit_use_hard_budget = bool(mbg_sched.get("use_hard_budget", False))
+                runtime_args._mixed_bit_active_gate_active = bool(mbg_sched.get("gate_active", False))
                 if bool(mbg_sched["should_freeze"]):
                     if not bool(getattr(runtime_args, "_mixed_bit_frozen", False)):
                         frozen_mean, choice_map = freeze_mixed_bit_gate(
@@ -10011,7 +10035,8 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                                 f"lin_bitops={summary['hard_lin_bitops_ratio']:.4f}x "
                                 f"w_avg={summary['hard_w_avg']:.4f} a_mac={summary['hard_a_avg_mac']:.4f} a_lin={summary['hard_a_avg_lin']:.4f} "
                                 f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
-                                if summary.get("granularity") == "op96"
+                                f"mm_counts={summary.get('attn_mm_a_counts', {})} "
+                                if summary.get("granularity") in {"op96", "op108"}
                                 else ""
                             )
                             print(
@@ -10022,12 +10047,15 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                     enforce_frozen_mixed_bit_grad(model)
                     set_gate_optimizer_lr_scale(optimizer, 0.0)
                 else:
+                    _eval_argmax = bool(mbg_sched.get("eval_use_argmax", mbg_sched["use_hard"]))
+                    _use_gumbel = bool(mbg_sched.get("use_gumbel", False))
                     apply_mixed_bit_schedule_to_model(
                         model,
                         gate_active=bool(mbg_sched["gate_active"]),
                         tau=float(mbg_sched["tau"]),
                         use_hard=bool(mbg_sched["use_hard"]),
-                        eval_use_argmax=bool(mbg_sched["use_hard"]),
+                        eval_use_argmax=_eval_argmax,
+                        use_gumbel=_use_gumbel,
                     )
                     if model_ema is not None:
                         apply_mixed_bit_schedule_to_model(
@@ -10035,7 +10063,8 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                             gate_active=False,
                             tau=float(mbg_sched["tau"]),
                             use_hard=bool(mbg_sched["use_hard"]),
-                            eval_use_argmax=bool(mbg_sched["use_hard"]),
+                            eval_use_argmax=_eval_argmax,
+                            use_gumbel=False,
                         )
                     gate_lr_scale = (
                         float(getattr(runtime_args, "mixed_bit_gate_lr", 0.002)) / max(float(runtime_args.lr), 1e-12)
@@ -10051,7 +10080,8 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                             f"w_avg={summary['soft_w_avg']:.4f}/{summary['hard_w_avg']:.4f} "
                             f"a_mac={summary['soft_a_avg_mac']:.4f}/{summary['hard_a_avg_mac']:.4f} "
                             f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
-                            if summary.get("granularity") == "op96"
+                            f"mm_counts={summary.get('attn_mm_a_counts', {})} "
+                            if summary.get("granularity") in {"op96", "op108"}
                             else ""
                         )
                         print(
@@ -10109,7 +10139,8 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                         f"a_lin={summary['hard_a_avg_lin']:.4f} "
                         f"ent={summary.get('gate_entropy', 0.0):.3f} med_margin={summary.get('med_margin', 0.0):.4f} "
                         f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
-                        if summary.get("granularity") == "op96"
+                        f"mm_counts={summary.get('attn_mm_a_counts', {})} "
+                        if summary.get("granularity") in {"op96", "op108"}
                         else ""
                     )
                     print(
@@ -10220,9 +10251,10 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                         f"full_bitops={summary['hard_full_bitops_ratio']:.4f}x "
                         f"lin_bitops={summary['hard_lin_bitops_ratio']:.4f}x "
                         f"w_avg={summary['hard_w_avg']:.4f} a_mac={summary['hard_a_avg_mac']:.4f} a_lin={summary['hard_a_avg_lin']:.4f} "
-                        f"proj_adj={adj}/96 med_margin={summary.get('med_margin', 0.0):.4f} "
+                        f"proj_adj={adj}/{summary.get('num_gates', 96)} med_margin={summary.get('med_margin', 0.0):.4f} "
                         f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
-                        if summary.get("granularity") == "op96"
+                        f"mm_counts={summary.get('attn_mm_a_counts', {})} "
+                        if summary.get("granularity") in {"op96", "op108"}
                         else ""
                     )
                     print(

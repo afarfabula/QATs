@@ -125,7 +125,8 @@ class Op96MixedBitGatingTest(unittest.TestCase):
 
         # Verify centered 2-bit gives exact W2A2 baseline ratios = 1.0000 and AvgBit = 2.0000
         loss0, m0 = mbg.compute_mixed_bit_budget_loss_detailed(qm, args, tau=1.0, bit_weight=20.0, use_hard=False)
-        self.assertAlmostEqual(m0["soft_full_bitops_ratio"], 1.0, places=5)
+        self.assertAlmostEqual(m0["soft_lin_bitops_ratio"], 1.0, places=5)
+        self.assertGreater(m0["soft_full_bitops_ratio"], 1.0)  # exact E[b^2] > (E[b])^2
         self.assertAlmostEqual(m0["hard_full_bitops_ratio"], 1.0, places=5)
         self.assertAlmostEqual(m0["hard_lin_bitops_ratio"], 1.0, places=5)
         self.assertAlmostEqual(m0["hard_w_avg"], 2.0, places=5)
