@@ -3,6 +3,8 @@ import torch.nn as nn
 import math
 import numpy as np
 
+from ..subgrid_staircase import SubgridCurriculumWeightMixin, _statsq_subgrid_round
+
 ## create 1D mask
 def create_mask(s2, prob):
     raw = torch.zeros((s2,))
@@ -119,9 +121,10 @@ class TrackOscillation(nn.Module):
             if self.use_ema_x_int:
                 self.ema_x_int = x_int.detach().clone()
 
-class StatsQuantizer(nn.Module):
+class StatsQuantizer(SubgridCurriculumWeightMixin, nn.Module):
     def __init__(self, num_bits, clip_learnable):
         super(StatsQuantizer, self).__init__()
+        self._init_curriculum_state()
         self.num_bits = num_bits
         init_act_clip_val = 2.0
 
@@ -146,22 +149,21 @@ class StatsQuantizer(nn.Module):
             scaling_factor = scaling_factor * float(getattr(self, "aoq_scale_ratio", 1.0))
             self.s = scaling_factor.squeeze()
             scaled_weights = real_weights.detach() / scaling_factor
-            cliped_weights = scaled_weights.clamp(-1.0, 1.0 - 1e-6)
-            if int(self.num_bits) == 0:
-                # Ternary levels {-1, 0, 1}; bit=0 is an internal sentinel.
-                quan_weights_no_grad = scaling_factor * torch.round(cliped_weights)
-            else:
-                n = float(2 ** (self.num_bits - 1))
-                quan_weights_no_grad = scaling_factor * ((torch.round(cliped_weights * n - 0.5) + 0.5) / n)
+            cliped_weights = scaled_weights.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+            is_ternary = int(self.num_bits) == 0
+            n = 1.0 if is_ternary else float(2 ** (self.num_bits - 1))
+            q_unscaled = self._statsq_quant_with_curriculum(cliped_weights, n=n, is_ternary=is_ternary)
+            quan_weights_no_grad = scaling_factor * q_unscaled
         quan_weights = quan_weights_no_grad - real_weights.detach() + real_weights
 
         return quan_weights
     
 
       
-class StatsQuantizer_specific_4_qkreparam_cga(nn.Module):
+class StatsQuantizer_specific_4_qkreparam_cga(SubgridCurriculumWeightMixin, nn.Module):
     def __init__(self, num_bits, clip_learnable, boundaryRange = 0.005):
         super(StatsQuantizer_specific_4_qkreparam_cga, self).__init__()
+        self._init_curriculum_state()
 
         self.num_bits = num_bits
         init_act_clip_val = 2.0
@@ -183,12 +185,12 @@ class StatsQuantizer_specific_4_qkreparam_cga(nn.Module):
         scaling_factor = scaling_factor.detach() * float(getattr(self, "aoq_scale_ratio", 1.0))
         self.s = scaling_factor.detach().squeeze()
         scaled_weights = real_weights/scaling_factor
-        cliped_weights = torch.clamp(scaled_weights, min=(-self.clip_val/2), max=(self.clip_val/2)-1e-6)
+        cliped_weights = torch.clamp(scaled_weights, min=(-self.clip_val/2)+1e-6, max=(self.clip_val/2)-1e-6)
         n = float(2 ** (self.num_bits - 1))
         b4_round = (cliped_weights) * n - 0.5 
         
         if self.training:
-            not_freeze_idx = torch.zeros_like(real_weights).cuda()
+            not_freeze_idx = torch.zeros_like(real_weights)
             for i in np.arange(start=-(2**(self.num_bits - 1)),stop=(2**(self.num_bits - 1) - 1)): # 0.5 - boundaryRange < x < 0.5 + boundaryRange
                 within_boundary = ((b4_round - i) <= (0.5 + self.boundaryRange)) *  ((b4_round - i) >= (0.5 - self.boundaryRange)) #idx of # 0.5 - boundaryRange < x < 0.5 + boundaryRange
                 not_freeze_idx  = not_freeze_idx + within_boundary.float()
@@ -196,21 +198,28 @@ class StatsQuantizer_specific_4_qkreparam_cga(nn.Module):
             freeze_idx = 1.0-not_freeze_idx
             b4_round = b4_round.detach() * freeze_idx + b4_round* (1-freeze_idx) 
         
-        quan_weights_no_grad = scaling_factor * ((torch.round( b4_round ) + 0.5) / n)
+        quan_weights_no_grad = scaling_factor * ((self._statsq_cga_round_b4_with_curriculum(b4_round) + 0.5) / n)
         quan_weights = quan_weights_no_grad.detach() - real_weights.detach() + real_weights
 
         return quan_weights
     
 
-class StatsQuantizer_4d(nn.Module): # B, num_heads, N, in_features
+class StatsQuantizer_4d(SubgridCurriculumWeightMixin, nn.Module): # B, num_heads, N, in_features
     def __init__(self, num_bits, clip_learnable):
         super(StatsQuantizer_4d, self).__init__()
+        self._init_curriculum_state()
 
         self.num_bits = num_bits
         init_act_clip_val = 2.0
         self.clip_val = nn.Parameter(torch.Tensor([init_act_clip_val]), requires_grad=False)
         self.s = None
         self.aoq_scale_ratio = 1.0
+
+    @staticmethod
+    def _round_bit_zero(cliped_weights, div):
+        # The original 4D quantizer used a mid-rise grid with n=0.5 for bit zero.
+        # Keep that strict endpoint and use ternary sub-grids during the curriculum.
+        return _statsq_subgrid_round(cliped_weights, n=0.5, div=div, is_ternary=div != 1)
     
     def forward(self, weight):
 
@@ -221,9 +230,13 @@ class StatsQuantizer_4d(nn.Module): # B, num_heads, N, in_features
             scaling_factor = scaling_factor * float(getattr(self, "aoq_scale_ratio", 1.0))
             self.s = scaling_factor.squeeze()
             scaled_weights = real_weights.detach() / scaling_factor
-            cliped_weights = scaled_weights.clamp(-1.0, 1.0 - 1e-6)
-            n = float(2 ** (self.num_bits - 1))
-            quan_weights_no_grad = scaling_factor * ((torch.round(cliped_weights * n - 0.5) + 0.5) / n)
+            cliped_weights = scaled_weights.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+            if int(self.num_bits) == 0:
+                q_unscaled = self._round_with_curriculum(cliped_weights, self._round_bit_zero)
+            else:
+                n = float(2 ** (self.num_bits - 1))
+                q_unscaled = self._statsq_quant_with_curriculum(cliped_weights, n=n)
+            quan_weights_no_grad = scaling_factor * q_unscaled
         quan_weights = quan_weights_no_grad - real_weights.detach() + real_weights
 
         return quan_weights

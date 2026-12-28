@@ -2,6 +2,8 @@ import torch
 
 import numpy as np
 
+from ..subgrid_staircase import SubgridCurriculumMixin
+
 
 def grad_scale(x, scale):
     y = x
@@ -12,6 +14,10 @@ def round_pass(x):
     y = x.round()
     y_grad = x
     return (y - y_grad).detach() + y_grad
+
+def binary_sign_pass(x):
+    y = torch.where(x >= 0, torch.ones_like(x), -torch.ones_like(x))
+    return (y - x).detach() + x
 
 def clip(x, eps):
     x_clip = x.clamp_min(eps)
@@ -130,7 +136,8 @@ class LsqQuantizerWeight(torch.nn.Module):
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
             x = round_pass(x)
         elif self.bit == 1 and not self.all_positive:
-            x = torch.sign(x)
+            x = torch.clamp(x, self.thd_neg, self.thd_pos)
+            x = binary_sign_pass(x)
         else:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
             x = round_pass(x)
@@ -318,7 +325,8 @@ class LsqQuantizerWeight_iterative_freezing(torch.nn.Module):
 
         x = x / s_scale
         if self.bit == 1 and not self.all_positive:
-            x = torch.sign(x)
+            x = torch.clamp(x, self.thd_neg, self.thd_pos)
+            x = binary_sign_pass(x)
         else:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
             x = round_pass(x)
@@ -340,9 +348,10 @@ class LsqQuantizerWeight_iterative_freezing(torch.nn.Module):
             f"per_channel={self.per_channel}"
         )
 
-class LsqQuantizer4img(torch.nn.Module):
+class LsqQuantizer4img(SubgridCurriculumMixin, torch.nn.Module):
     def __init__(self, bit = 8, all_positive=False,per_channel=True, learnable = True, **kwargs):
         super(LsqQuantizer4img, self).__init__()
+        self._init_curriculum_state()
 
         self.register_buffer('signed', torch.zeros(1))
         self.bit = bit
@@ -405,7 +414,7 @@ class LsqQuantizer4img(torch.nn.Module):
 
         x = x / s_scale
         x = torch.clamp(x, self.thd_neg, self.thd_pos)
-        x = round_pass(x)
+        x = self._lsq_round_with_curriculum(x)
         x = x * s_scale
         return x
 
@@ -510,9 +519,10 @@ class LsqQuantizer4Conv2d(torch.nn.Module):
             f"per_channel={self.per_channel}"
         )
 
-class LsqQuantizer4head_input(torch.nn.Module):
+class LsqQuantizer4head_input(SubgridCurriculumMixin, torch.nn.Module):
     def __init__(self, bit, all_positive=False,per_channel=True, learnable = True, **kwargs):
         super(LsqQuantizer4head_input, self).__init__()
+        self._init_curriculum_state()
 
         if all_positive:
             if bit == 1:
@@ -562,10 +572,11 @@ class LsqQuantizer4head_input(torch.nn.Module):
 
         x = x / s_scale
         if self.bit == 1 and not self.all_positive:
-            x = torch.sign(x)
+            x = torch.clamp(x, self.thd_neg, self.thd_pos)
+            x = self._lsq_binary_with_curriculum(x)
         else:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
-            x = round_pass(x)
+            x = self._lsq_round_with_curriculum(x)
         x = x * s_scale
         return x
 
@@ -577,9 +588,10 @@ class LsqQuantizer4head_input(torch.nn.Module):
             f"per_channel={self.per_channel}"
         )
 
-class LsqQuantizer(torch.nn.Module):
+class LsqQuantizer(SubgridCurriculumMixin, torch.nn.Module):
     def __init__(self, bit, all_positive=False,per_channel=True, learnable = True, **kwargs):
         super(LsqQuantizer, self).__init__()
+        self._init_curriculum_state()
 
         if all_positive:
             if bit == 0:
@@ -668,12 +680,13 @@ class LsqQuantizer(torch.nn.Module):
         x = x / s_scale
         if self.bit == 0:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
-            x = round_pass(x)
+            x = self._lsq_round_with_curriculum(x)
         elif self.bit == 1 and not self.all_positive:
-            x = torch.sign(x)
+            x = torch.clamp(x, self.thd_neg, self.thd_pos)
+            x = self._lsq_binary_with_curriculum(x)
         else:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
-            x = round_pass(x)
+            x = self._lsq_round_with_curriculum(x)
         x = x * s_scale
         return x
 
@@ -703,9 +716,10 @@ class LsqQuantizer(torch.nn.Module):
             f"per_channel={self.per_channel}"
         )
 
-class LsqQuantizer_only_headwise(torch.nn.Module):
+class LsqQuantizer_only_headwise(SubgridCurriculumMixin, torch.nn.Module):
     def __init__(self, bit, all_positive=False,per_channel=True, learnable = True, **kwargs):
         super(LsqQuantizer_only_headwise, self).__init__()
+        self._init_curriculum_state()
 
         if all_positive:
             if bit == 1:
@@ -777,10 +791,11 @@ class LsqQuantizer_only_headwise(torch.nn.Module):
 
         x = x / s_scale
         if self.bit == 1 and not self.all_positive:
-            x = torch.sign(x)
+            x = torch.clamp(x, self.thd_neg, self.thd_pos)
+            x = self._lsq_binary_with_curriculum(x)
         else:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
-            x = round_pass(x)
+            x = self._lsq_round_with_curriculum(x)
         x = x * s_scale
         return x
 
@@ -792,9 +807,10 @@ class LsqQuantizer_only_headwise(torch.nn.Module):
             f"per_channel={self.per_channel}"
         )
 
-class LsqQuantizer4v(torch.nn.Module):
+class LsqQuantizer4v(SubgridCurriculumMixin, torch.nn.Module):
     def __init__(self, bit, all_positive=False,per_channel=True, learnable = True, **kwargs):
         super(LsqQuantizer4v, self).__init__()
+        self._init_curriculum_state()
 
         if all_positive:
             if bit == 0:
@@ -887,12 +903,13 @@ class LsqQuantizer4v(torch.nn.Module):
         x = x / s_scale
         if self.bit == 0:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
-            x = round_pass(x)
+            x = self._lsq_round_with_curriculum(x)
         elif self.bit == 1 and not self.all_positive:
-            x = torch.sign(x)
+            x = torch.clamp(x, self.thd_neg, self.thd_pos)
+            x = self._lsq_binary_with_curriculum(x)
         else:
             x = torch.clamp(x, self.thd_neg, self.thd_pos)
-            x = round_pass(x)
+            x = self._lsq_round_with_curriculum(x)
         x = x * s_scale
         return x
 

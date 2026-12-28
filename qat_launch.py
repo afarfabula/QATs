@@ -42,6 +42,18 @@ THIRD_PARTY = ROOT / "third_party"
 OFQ_ROOT = THIRD_PARTY / "OFQ"
 _OFQ_TRAIN_MODULE = None
 
+_ROUND_CURRICULUM_OPTIONS = (
+    ("mode", "none", {"choices": ("none", "direct", "staircase", "staircase_fp_mix")}),
+    ("scope", "all", {"choices": ("act", "weight", "all")}),
+    ("init_prob", 0.99, {"type": float}),
+    ("final_prob", 0.0, {"type": float}),
+    ("end_epoch_ratio", 0.4, {"type": float}),
+    ("stages", "fp,4,2,1", {"type": str}),
+    ("granularity", "epoch", {"choices": ("epoch", "step")}),
+    ("bit_ratios", "", {"type": str}),
+)
+
+
 if hasattr(torch.serialization, "add_safe_globals"):
     torch.serialization.add_safe_globals([argparse.Namespace, SimpleNamespace])
 
@@ -538,6 +550,7 @@ def build_ofq(args: argparse.Namespace) -> Tuple[List[str], Path, Dict[str, str]
     append_optional_value(command, "--warmup-epochs", args.warmup_epochs)
     append_optional_value(command, "--warmup-lr", args.warmup_lr)
     append_optional_value(command, "--min-lr", args.min_lr)
+    append_optional_value(command, "--cooldown-min-lr", getattr(args, "cooldown_min_lr", None))
     append_optional_value(command, "--resume", normalize_path(args.resume))
     append_optional_flag(command, "--no-resume-opt", args.no_resume_opt)
     append_optional_flag(command, "--resume-opt-force-lr", args.resume_opt_force_lr)
@@ -742,6 +755,13 @@ def build_ofq(args: argparse.Namespace) -> Tuple[List[str], Path, Dict[str, str]
     append_optional_value(command, "--depth-bit-profile", getattr(args, "depth_bit_profile", None))
     append_optional_value(command, "--depth-weight-bit-profile", getattr(args, "depth_weight_bit_profile", None))
     append_optional_value(command, "--depth-act-bit-profile", getattr(args, "depth_act_bit_profile", None))
+    curriculum_values = [
+        getattr(args, f"round_curriculum_{name}", default)
+        for name, default, _ in _ROUND_CURRICULUM_OPTIONS
+    ]
+    if any(value != default for value, (_, default, _) in zip(curriculum_values, _ROUND_CURRICULUM_OPTIONS)):
+        for value, (name, _, _) in zip(curriculum_values, _ROUND_CURRICULUM_OPTIONS):
+            append_optional_value(command, f"--round-curriculum-{name.replace('_', '-')}", value)
     append_optional_value(command, "--progressive-bit-schedule", getattr(args, "progressive_bit_schedule", None))
     append_optional_flag(command, "--progressive-bit-rescale-lsq", getattr(args, "progressive_bit_rescale_lsq", False))
     append_optional_value(command, "--progressive-bit-recalibrate-epochs", getattr(args, "progressive_bit_recalibrate_epochs", None))
@@ -886,8 +906,18 @@ def create_loader_compat(dataset, **kwargs):
     return create_loader(dataset, **filtered)
 
 
+def add_round_curriculum_arguments(parser: argparse.ArgumentParser, *, defaults: bool) -> None:
+    for name, default, kwargs in _ROUND_CURRICULUM_OPTIONS:
+        parser.add_argument(
+            f"--round-curriculum-{name.replace('_', '-')}",
+            default=default if defaults else argparse.SUPPRESS,
+            **kwargs,
+        )
+
+
 def build_ofq_runtime_overrides(extra_args: Sequence[str]) -> Dict[str, object]:
     parser = argparse.ArgumentParser(add_help=False)
+    add_round_curriculum_arguments(parser, defaults=False)
     parser.add_argument("--skip_validate", action="store_true")
     parser.add_argument("--eval-only", dest="eval_only", action="store_true")
     parser.add_argument("--max_train_updates", type=int)
@@ -940,6 +970,7 @@ def build_ofq_runtime_overrides(extra_args: Sequence[str]) -> Dict[str, object]:
     parser.add_argument("--warmup-lr", dest="warmup_lr", type=float)
     parser.add_argument("--scheduler-epochs", dest="scheduler_epochs", type=int)
     parser.add_argument("--min-lr", dest="min_lr", type=float)
+    parser.add_argument("--cooldown-min-lr", dest="cooldown_min_lr", type=float)
     parser.add_argument("--recovery-interval", dest="recovery_interval", type=int)
     parser.add_argument("--checkpoint-hist", dest="checkpoint_hist", type=int)
     parser.add_argument("--epoch-checkpoint-interval", dest="epoch_checkpoint_interval", type=int)
@@ -1377,6 +1408,39 @@ def normalize_optional_string(value: object) -> object:
     return value
 
 
+def normalize_ofq_round_curriculum(config: Dict[str, object]) -> None:
+    with patched_sys_path([OFQ_ROOT]):
+        from src.quantization.subgrid_staircase import (
+            VALID_GRANULARITIES,
+            VALID_SCOPES,
+            compute_round_curriculum_state,
+            parse_bit_end_ratios,
+            parse_subgrid_stages,
+        )
+
+    for name, choices in (("scope", VALID_SCOPES), ("granularity", VALID_GRANULARITIES)):
+        key = f"round_curriculum_{name}"
+        if config[key] not in choices:
+            raise ValueError(f"invalid {key}: {config[key]!r}")
+
+    for name in ("init_prob", "final_prob", "end_epoch_ratio"):
+        key = f"round_curriculum_{name}"
+        config[key] = float(config[key])
+    config["round_curriculum_stages_raw"] = str(config["round_curriculum_stages"])
+    config["round_curriculum_stages"] = parse_subgrid_stages(config["round_curriculum_stages_raw"])
+    config["round_curriculum_bit_ratios_raw"] = str(config.get("round_curriculum_bit_ratios", "") or "")
+    config["round_curriculum_bit_ratios_map"] = parse_bit_end_ratios(config["round_curriculum_bit_ratios_raw"])
+    compute_round_curriculum_state(
+        0,
+        config["epochs"],
+        mode=config["round_curriculum_mode"],
+        init_prob=config["round_curriculum_init_prob"],
+        final_prob=config["round_curriculum_final_prob"],
+        end_epoch_ratio=config["round_curriculum_end_epoch_ratio"],
+        stages=config["round_curriculum_stages"],
+    )
+
+
 def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
     defaults = {
         "dataset": "hf-parquet-imagenet" if args.dataset_format != "folder" else "torch/image_folder",
@@ -1724,6 +1788,7 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
         "warmup_epochs": 0,
         "scheduler_epochs": None,
         "min_lr": 1e-5,
+        "cooldown_min_lr": None,
         "workers": 4,
         "batch_size": 32,
         "validation_batch_size_multiplier": 1,
@@ -1778,6 +1843,8 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
         defaults["scheduler_epochs"] = args.scheduler_epochs
     if args.min_lr is not None:
         defaults["min_lr"] = args.min_lr
+    if getattr(args, "cooldown_min_lr", None) is not None:
+        defaults["cooldown_min_lr"] = args.cooldown_min_lr
     if args.no_resume_opt:
         defaults["no_resume_opt"] = True
     if args.resume_opt_force_lr:
@@ -2290,6 +2357,9 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
     if args.compile_mode is not None:
         defaults["compile_mode"] = args.compile_mode
 
+    for name, default, _ in _ROUND_CURRICULUM_OPTIONS:
+        key = f"round_curriculum_{name}"
+        defaults[key] = getattr(args, key, default)
     defaults.update(build_ofq_runtime_overrides(args.extra_arg))
     defaults["aa"] = normalize_optional_string(defaults.get("aa"))
     defaults["train_interpolation"] = normalize_optional_string(defaults.get("train_interpolation"))
@@ -2297,8 +2367,11 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
     defaults["lr"] = float(defaults["lr"])
     defaults["warmup_lr"] = float(defaults["warmup_lr"])
     defaults["min_lr"] = float(defaults["min_lr"])
+    if defaults.get("cooldown_min_lr") is not None:
+        defaults["cooldown_min_lr"] = float(defaults["cooldown_min_lr"])
     defaults["weight_decay"] = float(defaults["weight_decay"])
     defaults["epochs"] = int(defaults["epochs"])
+    normalize_ofq_round_curriculum(defaults)
     defaults["batch_size"] = int(defaults["batch_size"])
     defaults["workers"] = int(defaults["workers"])
     defaults["num_aug_repeats"] = int(defaults.get("num_aug_repeats", 0) or 0)
@@ -2782,6 +2855,27 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
     )
     defaults["mixed_bit_hard_budget"] = os.environ.get("MIXED_BIT_HARD_BUDGET", "1") == "1"
     defaults["mixed_bit_smoke_batches"] = max(0, int(os.environ.get("MIXED_BIT_SMOKE_BATCHES", "0")))
+    defaults["mixed_bit_granularity"] = os.environ.get("MIXED_BIT_GRANULARITY", "submodule").strip().lower()
+    defaults["mixed_bit_weight_candidates"] = os.environ.get("MIXED_BIT_WEIGHT_CANDIDATES", "").strip()
+    defaults["mixed_bit_act_candidates"] = os.environ.get("MIXED_BIT_ACT_CANDIDATES", "").strip()
+    _w_init_raw = os.environ.get("MIXED_BIT_WEIGHT_INIT_LOGITS", "").strip()
+    defaults["mixed_bit_weight_init_logits"] = (
+        tuple(float(item.strip()) for item in _w_init_raw.split(",") if item.strip()) if _w_init_raw else ()
+    )
+    _a_init_raw = os.environ.get("MIXED_BIT_ACT_INIT_LOGITS", "").strip()
+    defaults["mixed_bit_act_init_logits"] = (
+        tuple(float(item.strip()) for item in _a_init_raw.split(",") if item.strip()) if _a_init_raw else ()
+    )
+    defaults["mixed_bit_target_bitops"] = float(os.environ.get("MIXED_BIT_TARGET_BITOPS", "1.0"))
+    defaults["mixed_bit_target_wbits"] = float(os.environ.get("MIXED_BIT_TARGET_WBITS", str(defaults["mixed_bit_target_bits"])))
+    defaults["mixed_bit_target_abits"] = float(os.environ.get("MIXED_BIT_TARGET_ABITS", str(defaults["mixed_bit_target_bits"])))
+    defaults["mixed_bit_budget_margin"] = float(os.environ.get("MIXED_BIT_BUDGET_MARGIN", "0.005"))
+    defaults["op_bit_profile_json"] = os.environ.get("OP_BIT_PROFILE_JSON", "").strip()
+    defaults["mixed_bit_tau_anneal_mode"] = os.environ.get("MIXED_BIT_TAU_ANNEAL_MODE", "linear").strip().lower()
+    defaults["mixed_bit_entropy_weight"] = float(os.environ.get("MIXED_BIT_ENTROPY_WEIGHT", "0.0"))
+    defaults["mixed_bit_budget_floor_bitops"] = float(os.environ.get("MIXED_BIT_BUDGET_FLOOR_BITOPS", "0.0"))
+    defaults["mixed_bit_budget_floor_bits"] = float(os.environ.get("MIXED_BIT_BUDGET_FLOOR_BITS", "0.0"))
+    defaults["mixed_bit_step_anneal"] = os.environ.get("MIXED_BIT_STEP_ANNEAL", "0") == "1"
     if defaults["staircase_aux"] not in {"none", "rank", "kl"}:
         raise ValueError(f"STAIRCASE_AUX must be none/rank/kl, got {defaults['staircase_aux']!r}")
     if len(defaults["staircase_stage_epochs"]) != 3:
@@ -7079,29 +7173,59 @@ def create_ofq_optimizer(runtime_args: SimpleNamespace, model: nn.Module) -> tor
         raise NotImplementedError(f"当前 unified OFQ path 仅支持 AdamW，收到: {runtime_args.opt}")
     quant_lr_multiplier = float(getattr(runtime_args, "quant_lr_multiplier", 1.0))
     mixed_bit_gate_enable = bool(getattr(runtime_args, "mixed_bit_gate_enable", False))
-    if quant_lr_multiplier == 1.0 and not mixed_bit_gate_enable:
-        return torch.optim.AdamW(model.parameters(), lr=runtime_args.lr, weight_decay=runtime_args.weight_decay, betas=runtime_args.opt_betas, fused=True)
 
     from mixed_bit_gating import is_mixed_bit_gate_parameter
 
-    quant_params = []
-    base_params = []
+    raw_model = maybe_unwrap_ddp(model)
+    skip_wd_names = set()
+    if hasattr(raw_model, "no_weight_decay") and callable(raw_model.no_weight_decay):
+        skip_wd_names = set(raw_model.no_weight_decay())
+
+    base_decay_params = []
+    base_no_decay_params = []
+    quant_no_decay_params = []
     gate_params = []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if mixed_bit_gate_enable and is_mixed_bit_gate_parameter(name):
+        clean_name = name[7:] if name.startswith("module.") else name
+        if mixed_bit_gate_enable and is_mixed_bit_gate_parameter(clean_name):
             gate_params.append(param)
-        elif is_quant_or_shift_parameter(name):
-            quant_params.append(param)
+        elif is_quant_or_shift_parameter(clean_name):
+            # LSQ scales (.s), LearnableBias (.bias), and quantizer parameters must never suffer weight decay.
+            quant_no_decay_params.append(param)
+        elif param.ndim <= 1 or clean_name.endswith(".bias") or clean_name in skip_wd_names:
+            base_no_decay_params.append(param)
         else:
-            base_params.append(param)
-    param_groups = [
-        {"params": base_params, "lr": runtime_args.lr, "lr_scale": 1.0},
-    ]
-    if quant_params:
+            base_decay_params.append(param)
+
+    param_groups = []
+    if base_decay_params:
         param_groups.append(
-            {"params": quant_params, "lr": runtime_args.lr * quant_lr_multiplier, "lr_scale": quant_lr_multiplier}
+            {
+                "params": base_decay_params,
+                "lr": runtime_args.lr,
+                "weight_decay": float(runtime_args.weight_decay),
+                "lr_scale": 1.0,
+            }
+        )
+    if base_no_decay_params:
+        param_groups.append(
+            {
+                "params": base_no_decay_params,
+                "lr": runtime_args.lr,
+                "weight_decay": 0.0,
+                "lr_scale": 1.0,
+            }
+        )
+    if quant_no_decay_params:
+        param_groups.append(
+            {
+                "params": quant_no_decay_params,
+                "lr": runtime_args.lr * quant_lr_multiplier,
+                "weight_decay": 0.0,
+                "lr_scale": quant_lr_multiplier,
+            }
         )
     if gate_params:
         gate_lr = float(getattr(runtime_args, "mixed_bit_gate_lr", 0.002))
@@ -7115,32 +7239,57 @@ def create_ofq_optimizer(runtime_args: SimpleNamespace, model: nn.Module) -> tor
                 "is_mixed_bit_gate": True,
             }
         )
-    if runtime_args.local_rank == 0:
+    if getattr(runtime_args, "local_rank", 0) == 0:
         print(
-            "Using grouped LR: "
-            f"base_params={sum(p.numel() for p in base_params)}, "
-            f"quant_params={sum(p.numel() for p in quant_params)}, "
-            f"quant_lr_multiplier={quant_lr_multiplier}"
+            "Using OFQ AdamW param groups (timm no_weight_decay aligned): "
+            f"base_decay={sum(p.numel() for p in base_decay_params)}, "
+            f"base_no_decay={sum(p.numel() for p in base_no_decay_params)}, "
+            f"quant_no_decay={sum(p.numel() for p in quant_no_decay_params)}, "
+            f"gate={sum(p.numel() for p in gate_params)}, "
+            f"wd={runtime_args.weight_decay}, quant_lr_multiplier={quant_lr_multiplier}"
         )
-    return torch.optim.AdamW(param_groups, lr=runtime_args.lr, weight_decay=runtime_args.weight_decay, betas=runtime_args.opt_betas, fused=True)
+    use_fused = torch.cuda.is_available() and all(
+        p.is_cuda for grp in param_groups for p in grp["params"]
+    )
+    return torch.optim.AdamW(
+        param_groups,
+        lr=runtime_args.lr,
+        weight_decay=runtime_args.weight_decay,
+        betas=runtime_args.opt_betas,
+        fused=use_fused,
+    )
 
 
 class WarmupCosineScheduler:
-    def __init__(self, optimizer: torch.optim.Optimizer, base_lr: float, min_lr: float, warmup_updates: int, total_updates: int):
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        base_lr: float,
+        min_lr: float,
+        warmup_updates: int,
+        total_updates: int,
+        cooldown_min_lr: Optional[float] = None,
+        cooldown_updates: int = 0,
+    ):
         self.optimizer = optimizer
         self.base_lr = base_lr
         self.min_lr = min_lr
         self.warmup_updates = max(0, warmup_updates)
         self.total_updates = max(1, total_updates)
+        self.cooldown_min_lr = None if cooldown_min_lr is None else float(cooldown_min_lr)
+        self.cooldown_updates = max(0, int(cooldown_updates))
 
     def step_update(self, num_updates: int) -> None:
         if self.warmup_updates > 0 and num_updates <= self.warmup_updates:
             lr = self.base_lr * float(num_updates) / float(self.warmup_updates)
+        elif self.cooldown_min_lr is not None and self.cooldown_updates > 0 and num_updates > self.total_updates:
+            cd_progress = min(1.0, max(0.0, (num_updates - self.total_updates) / float(self.cooldown_updates)))
+            lr = self.cooldown_min_lr + 0.5 * (self.min_lr - self.cooldown_min_lr) * (1.0 + math.cos(cd_progress * math.pi))
         else:
             progress = 0.0
             if self.total_updates > self.warmup_updates:
                 progress = min(1.0, max(0.0, (num_updates - self.warmup_updates) / float(self.total_updates - self.warmup_updates)))
-            lr = self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (1.0 + torch.cos(torch.tensor(progress * torch.pi)).item())
+            lr = self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (1.0 + math.cos(progress * math.pi))
         for param_group in self.optimizer.param_groups:
             param_group["lr"] = lr * float(param_group.get("lr_scale", 1.0))
 
@@ -7150,6 +7299,8 @@ class WarmupCosineScheduler:
             "min_lr": self.min_lr,
             "warmup_updates": self.warmup_updates,
             "total_updates": self.total_updates,
+            "cooldown_min_lr": self.cooldown_min_lr,
+            "cooldown_updates": self.cooldown_updates,
             "last_lr": [group.get("lr") for group in self.optimizer.param_groups],
         }
 
@@ -7158,6 +7309,10 @@ class WarmupCosineScheduler:
         self.min_lr = float(state.get("min_lr", self.min_lr))
         self.warmup_updates = int(state.get("warmup_updates", self.warmup_updates))
         self.total_updates = int(state.get("total_updates", self.total_updates))
+        if "cooldown_min_lr" in state and state["cooldown_min_lr"] is not None:
+            self.cooldown_min_lr = float(state["cooldown_min_lr"])
+        if "cooldown_updates" in state:
+            self.cooldown_updates = max(0, int(state["cooldown_updates"]))
         last_lr = state.get("last_lr")
         if isinstance(last_lr, (list, tuple)):
             for param_group, lr in zip(self.optimizer.param_groups, last_lr):
@@ -7165,7 +7320,85 @@ class WarmupCosineScheduler:
                     param_group["lr"] = float(lr)
 
 
+def apply_ofq_round_curriculum(model, runtime_args, epoch, batch_fraction=0.0, emit_log=False):
+    from src.quantization.subgrid_staircase import (
+        compute_round_curriculum_state,
+        set_model_round_curriculum_by_bit,
+        set_model_round_curriculum_state,
+    )
+
+    bit_ratios = getattr(runtime_args, "round_curriculum_bit_ratios_map", None) or {}
+    if bit_ratios:
+        matched, per_bit = set_model_round_curriculum_by_bit(
+            model,
+            epoch,
+            runtime_args.epochs,
+            mode=runtime_args.round_curriculum_mode,
+            init_prob=runtime_args.round_curriculum_init_prob,
+            final_prob=runtime_args.round_curriculum_final_prob,
+            default_end_epoch_ratio=runtime_args.round_curriculum_end_epoch_ratio,
+            bit_end_ratios=bit_ratios,
+            stages=runtime_args.round_curriculum_stages,
+            scope=runtime_args.round_curriculum_scope,
+            batch_fraction=batch_fraction,
+        )
+        if emit_log and runtime_args.rank == 0:
+            rep_state = compute_round_curriculum_state(
+                epoch,
+                runtime_args.epochs,
+                mode=runtime_args.round_curriculum_mode,
+                init_prob=runtime_args.round_curriculum_init_prob,
+                final_prob=runtime_args.round_curriculum_final_prob,
+                end_epoch_ratio=max(bit_ratios.values()),
+                stages=runtime_args.round_curriculum_stages,
+                batch_fraction=batch_fraction,
+            )
+            bit_parts = []
+            for b, (cnt, st) in per_bit.items():
+                lbl = "T" if b == 0 else str(b)
+                bit_parts.append(f"b{lbl}(n={cnt},p={st.high_prob:.4f})")
+            print(
+                f"RoundCurriculum: epoch={epoch} mode={rep_state.mode} scope={runtime_args.round_curriculum_scope} "
+                f"granularity={runtime_args.round_curriculum_granularity} enabled={any(st.enabled for _, st in per_bit.values())} "
+                f"stage={rep_state.stage_index} high_div={rep_state.high_div} low_div={rep_state.low_div} "
+                f"high_prob={rep_state.high_prob:.6f} progress={rep_state.progress:.6f} modules={matched} "
+                f"per_bit=[{','.join(bit_parts)}]",
+                flush=True,
+            )
+        return
+
+    state = compute_round_curriculum_state(
+        epoch,
+        runtime_args.epochs,
+        mode=runtime_args.round_curriculum_mode,
+        init_prob=runtime_args.round_curriculum_init_prob,
+        final_prob=runtime_args.round_curriculum_final_prob,
+        end_epoch_ratio=runtime_args.round_curriculum_end_epoch_ratio,
+        stages=runtime_args.round_curriculum_stages,
+        batch_fraction=batch_fraction,
+    )
+    matched = set_model_round_curriculum_state(model, state, scope=runtime_args.round_curriculum_scope)
+    if emit_log and runtime_args.rank == 0:
+        print(
+            f"RoundCurriculum: epoch={epoch} mode={state.mode} scope={runtime_args.round_curriculum_scope} "
+            f"granularity={runtime_args.round_curriculum_granularity} enabled={state.enabled} "
+            f"stage={state.stage_index} high_div={state.high_div} low_div={state.low_div} "
+            f"high_prob={state.high_prob:.6f} progress={state.progress:.6f} modules={matched}",
+            flush=True,
+        )
+
+
 def validate_ofq(model: nn.Module, loader, loss_fn, runtime_args: SimpleNamespace, amp_autocast):
+    from src.quantization.subgrid_staircase import disable_model_round_curriculum
+
+    disable_model_round_curriculum(model)
+    try:
+        return _validate_ofq_strict(model, loader, loss_fn, runtime_args, amp_autocast)
+    finally:
+        disable_model_round_curriculum(model)
+
+
+def _validate_ofq_strict(model: nn.Module, loader, loss_fn, runtime_args: SimpleNamespace, amp_autocast):
     batch_time_m = AverageMeter()
     model.eval()
     if runtime_args.local_rank == 0:
@@ -7547,6 +7780,10 @@ def _dsh_topk_recall_loss(student_attn_info, teacher_attn_info, head_mode, k=5):
 
 
 def train_one_epoch_ofq(epoch: int, model: nn.Module, loader, optimizer: torch.optim.Optimizer, loss_fn, runtime_args: SimpleNamespace, lr_scheduler: WarmupCosineScheduler, output_dir: Path, amp_autocast, loss_scaler, teacher: Optional[nn.Module], mixup_fn, ref_model: Optional[nn.Module] = None, anchor_ref_model: Optional[nn.Module] = None, model_ema: Optional[nn.Module] = None, confidence_ref_model: Optional[nn.Module] = None):
+    step_round_curriculum = (
+        getattr(runtime_args, "round_curriculum_mode", "none") != "none"
+        and runtime_args.round_curriculum_granularity == "step"
+    )
     if runtime_args.mixup_off_epoch and epoch >= runtime_args.mixup_off_epoch:
         if runtime_args.prefetcher and hasattr(loader, "mixup_enabled"):
             loader.mixup_enabled = False
@@ -7661,6 +7898,19 @@ def train_one_epoch_ofq(epoch: int, model: nn.Module, loader, optimizer: torch.o
         if int(getattr(runtime_args, "mixed_bit_smoke_batches", 0)) > 0 and batch_idx >= int(runtime_args.mixed_bit_smoke_batches):
             break
         last_batch = batch_idx == last_idx
+        if (
+            bool(getattr(runtime_args, "mixed_bit_gate_enable", False))
+            and not bool(getattr(runtime_args, "_mixed_bit_frozen", False))
+            and bool(getattr(runtime_args, "mixed_bit_step_anneal", False))
+        ):
+            from mixed_bit_gating import mixed_bit_schedule_for_step, update_model_gate_tau
+
+            _mbg_frac = float(batch_idx) / float(max(1, len(loader)))
+            _mbg_step = mixed_bit_schedule_for_step(epoch, _mbg_frac, runtime_args)
+            runtime_args._mixed_bit_active_tau = float(_mbg_step["tau"])
+            runtime_args._mixed_bit_active_bit_weight = float(_mbg_step["bit_weight"])
+            runtime_args._mixed_bit_active_entropy_weight = float(_mbg_step.get("entropy_weight", 0.0))
+            update_model_gate_tau(model, float(_mbg_step["tau"]))
         update_step = ((batch_idx + 1) % accum_steps == 0) or last_batch
         aoq_schedule = getattr(runtime_args, "aoq_explore_update_schedule", None) or []
         scheduled_aoq = aoq_explore_schedule_value(runtime_args, local_update_count)
@@ -7789,6 +8039,9 @@ def train_one_epoch_ofq(epoch: int, model: nn.Module, loader, optimizer: torch.o
         sync_context = contextlib.nullcontext()
         if runtime_args.distributed and not update_step and hasattr(model, "no_sync"):
             sync_context = model.no_sync()
+
+        if step_round_curriculum:
+            apply_ofq_round_curriculum(model, runtime_args, epoch, batch_fraction=batch_idx / max(1, len(loader)))
 
         with sync_context:
             with amp_autocast():
@@ -8512,24 +8765,43 @@ def train_one_epoch_ofq(epoch: int, model: nn.Module, loader, optimizer: torch.o
             if (
                 bool(getattr(runtime_args, "mixed_bit_gate_enable", False))
                 and not bool(getattr(runtime_args, "_mixed_bit_frozen", False))
-                and float(getattr(runtime_args, "_mixed_bit_active_bit_weight", 0.0)) > 0.0
+                and (
+                    float(getattr(runtime_args, "_mixed_bit_active_bit_weight", 0.0)) > 0.0
+                    or float(getattr(runtime_args, "_mixed_bit_active_entropy_weight", 0.0)) > 0.0
+                )
             ):
-                from mixed_bit_gating import compute_mixed_bit_budget_loss
+                from mixed_bit_gating import compute_mixed_bit_budget_loss_detailed
 
-                mbg_loss, mbg_soft_bits, mbg_hard_bits = compute_mixed_bit_budget_loss(
+                _cur_tau = float(getattr(runtime_args, "_mixed_bit_active_tau", 1.0))
+                mbg_loss, mbg_m = compute_mixed_bit_budget_loss_detailed(
                     model,
                     runtime_args,
-                    tau=float(getattr(runtime_args, "_mixed_bit_active_tau", 1.0)),
+                    tau=_cur_tau,
                     bit_weight=float(getattr(runtime_args, "_mixed_bit_active_bit_weight", 0.0)),
                     use_hard=bool(getattr(runtime_args, "_mixed_bit_use_hard_budget", False)),
+                    entropy_weight=float(getattr(runtime_args, "_mixed_bit_active_entropy_weight", 0.0)),
                 )
                 loss = loss + mbg_loss.to(dtype=loss.dtype)
-                if runtime_args.local_rank == 0 and update_step and (local_update_count % 200 == 0 or last_batch):
-                    print(
-                        f"MixedBitGateStep: epoch={epoch} update={local_update_count} "
-                        f"soft_bits={mbg_soft_bits:.4f} hard_bits={mbg_hard_bits:.4f} "
-                        f"bit_loss={float(mbg_loss.detach().item()):.5f}"
-                    )
+                if runtime_args.local_rank == 0 and update_step and (local_update_count % 100 == 0 or last_batch):
+                    if "hard_full_bitops_ratio" in mbg_m:
+                        print(
+                            f"MixedBitGateStep: epoch={epoch} update={local_update_count} "
+                            f"tau={_cur_tau:.3f} ent={mbg_m.get('gate_entropy', 0.0):.3f} "
+                            f"soft_bitops={mbg_m['soft_full_bitops_ratio']:.4f} hard_bitops={mbg_m['hard_full_bitops_ratio']:.4f} "
+                            f"hard_lin={mbg_m['hard_lin_bitops_ratio']:.4f} "
+                            f"w_avg={mbg_m['soft_w_avg']:.4f}/{mbg_m['hard_w_avg']:.4f} "
+                            f"a_mac={mbg_m['soft_a_avg_mac']:.4f}/{mbg_m['hard_a_avg_mac']:.4f} "
+                            f"a_lin={mbg_m['hard_a_avg_lin']:.4f} "
+                            f"bit_loss={float(mbg_loss.detach().item()):.5f}",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"MixedBitGateStep: epoch={epoch} update={local_update_count} "
+                            f"soft_bits={mbg_m['soft_mean_bits']:.4f} hard_bits={mbg_m['hard_mean_bits']:.4f} "
+                            f"bit_loss={float(mbg_loss.detach().item()):.5f}",
+                            flush=True,
+                        )
 
             loss_for_log = loss.detach()
             ref_attn_kl_loss_for_log = ref_attn_kl_loss.detach()
@@ -8810,13 +9082,14 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
     runtime_args.device = f"cuda:{local_rank if runtime_args.distributed else runtime_args.gpu_id}"
 
     if runtime_args.distributed:
-        dist.init_process_group(backend="nccl", init_method=f"tcp://127.0.0.1:{runtime_args.tcp_port}", rank=local_rank, world_size=runtime_args.world_size)
+        dist.init_process_group(backend=(os.environ.get("OFQ_DIST_BACKEND", "nccl").strip().lower() or "nccl"), init_method=f"tcp://127.0.0.1:{runtime_args.tcp_port}", rank=local_rank, world_size=runtime_args.world_size)
         torch.cuda.set_device(local_rank)
     else:
         torch.cuda.set_device(runtime_args.gpu_id)
 
     random_seed(runtime_args.seed, runtime_args.rank)
     import src  # noqa: F401
+    from src.quantization.subgrid_staircase import disable_model_round_curriculum
 
     qqkkvv = runtime_args.kd_hard_and_soft in {2, 3} or runtime_args.teacher_qk_rel_weight > 0 or runtime_args.teacher_qkv_rel_weight > 0
     if runtime_args.model_type == "deit":
@@ -8826,6 +9099,20 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
 
     if runtime_args.quantized:
         model = get_ofq_qat_model(model, runtime_args)
+    if getattr(runtime_args, "op_bit_profile_json", ""):
+        from mixed_bit_gating import apply_static_op_bit_profile
+
+        op_prof_info = apply_static_op_bit_profile(model, runtime_args.op_bit_profile_json, runtime_args=runtime_args)
+        if runtime_args.local_rank == 0:
+            print(
+                "Applied static op96 bit profile: "
+                f"path={runtime_args.op_bit_profile_json}, "
+                f"gates={op_prof_info['num_gates']}, quantizers={op_prof_info['replaced_quantizers']}, "
+                f"full_bitops={op_prof_info['full_bitops_ratio']:.4f}x, "
+                f"lin_bitops={op_prof_info['lin_bitops_ratio']:.4f}x, "
+                f"w_avg={op_prof_info['w_avg']:.4f}, a_mac={op_prof_info['a_avg_mac']:.4f}, a_lin={op_prof_info['a_avg_lin']:.4f}, "
+                f"w_counts={op_prof_info['w_counts']}, a_counts={op_prof_info['a_counts']}"
+            )
     if bool(getattr(runtime_args, "mixed_bit_gate_enable", False)):
         from mixed_bit_gating import install_mixed_bit_gating
 
@@ -8833,10 +9120,14 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
         if runtime_args.local_rank == 0:
             print(
                 "Installed MultiBitGatedQuantizer wrappers: "
+                f"granularity={getattr(runtime_args, '_mixed_bit_granularity', 'submodule')}, "
                 f"wrapped_quantizers={mbg_count}, "
-                f"candidates={getattr(runtime_args, 'mixed_bit_candidates', 'T,2,3')}, "
-                f"submodules={len(getattr(runtime_args, '_mixed_bit_gate_entries', ()))}, "
-                f"target_bits={runtime_args.mixed_bit_target_bits}, "
+                f"gates={len(getattr(runtime_args, '_mixed_bit_gate_entries', ()))}, "
+                f"w_candidates={getattr(runtime_args, '_mixed_bit_weight_candidate_bits', getattr(runtime_args, '_mixed_bit_candidate_bits', ()))}, "
+                f"a_candidates={getattr(runtime_args, '_mixed_bit_act_candidate_bits', getattr(runtime_args, '_mixed_bit_candidate_bits', ()))}, "
+                f"target_bitops={getattr(runtime_args, 'mixed_bit_target_bitops', 1.0)}, "
+                f"target_wbits={getattr(runtime_args, 'mixed_bit_target_wbits', runtime_args.mixed_bit_target_bits)}, "
+                f"target_abits={getattr(runtime_args, 'mixed_bit_target_abits', runtime_args.mixed_bit_target_bits)}, "
                 f"init_logits={runtime_args.mixed_bit_init_logits}"
             )
     if runtime_args.attention_softmax_quantizer != "lsq":
@@ -9042,6 +9333,7 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
             model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local_rank])
         validate_loss_fn = nn.CrossEntropyLoss().cuda()
         try:
+            disable_model_round_curriculum(model)
             metrics = validate_ofq(model, loader_eval, validate_loss_fn, runtime_args, amp_autocast)
             if runtime_args.local_rank == 0:
                 print(f"Eval-only metrics: {metrics}")
@@ -9171,12 +9463,16 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
             )
     optimizer = create_ofq_optimizer(runtime_args, model)
     updates_per_epoch = max(1, (len(loader_train) + max(1, runtime_args.grad_accum_steps) - 1) // max(1, runtime_args.grad_accum_steps))
+    sched_epochs = runtime_args.scheduler_epochs or runtime_args.epochs
+    cooldown_epochs = max(0, int(runtime_args.epochs) - int(sched_epochs))
     lr_scheduler = WarmupCosineScheduler(
         optimizer,
         base_lr=runtime_args.lr,
         min_lr=runtime_args.min_lr,
         warmup_updates=runtime_args.warmup_epochs * updates_per_epoch,
-        total_updates=(runtime_args.scheduler_epochs or runtime_args.epochs) * updates_per_epoch,
+        total_updates=sched_epochs * updates_per_epoch,
+        cooldown_min_lr=getattr(runtime_args, "cooldown_min_lr", None),
+        cooldown_updates=cooldown_epochs * updates_per_epoch,
     )
 
     start_epoch = 0
@@ -9431,6 +9727,19 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                 f"path={runtime_args.candidate_bin_anchor_source_checkpoint}, "
                 f"tensors={len(runtime_args._candidate_bin_anchor_source_state)}"
             )
+
+    if runtime_args.rank == 0 and runtime_args.round_curriculum_mode != "none":
+        print(
+            f"RoundCurriculum recipe: mode={runtime_args.round_curriculum_mode} "
+            f"scope={runtime_args.round_curriculum_scope} init_prob={runtime_args.round_curriculum_init_prob} "
+            f"final_prob={runtime_args.round_curriculum_final_prob} "
+            f"end_epoch_ratio={runtime_args.round_curriculum_end_epoch_ratio} "
+            f"stages={runtime_args.round_curriculum_stages_raw} granularity={runtime_args.round_curriculum_granularity} "
+            f"epochs={runtime_args.epochs} mixup={runtime_args.mixup} cutmix={runtime_args.cutmix} "
+            f"model_ema={runtime_args.model_ema} use_kd={runtime_args.use_kd} "
+            f"kd_hard_and_soft={runtime_args.kd_hard_and_soft}",
+            flush=True,
+        )
 
     try:
         active_wbits = int(runtime_args.wq_bitw)
@@ -9688,14 +9997,25 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                 mbg_sched = mixed_bit_schedule_for_epoch(epoch, runtime_args)
                 runtime_args._mixed_bit_active_tau = float(mbg_sched["tau"])
                 runtime_args._mixed_bit_active_bit_weight = float(mbg_sched["bit_weight"])
+                runtime_args._mixed_bit_active_entropy_weight = float(mbg_sched.get("entropy_weight", 0.0))
                 runtime_args._mixed_bit_use_hard_budget = bool(mbg_sched.get("use_hard_budget", False))
                 if bool(mbg_sched["should_freeze"]):
                     if not bool(getattr(runtime_args, "_mixed_bit_frozen", False)):
-                        frozen_mean, choice_map = freeze_mixed_bit_gate(model, runtime_args, model_ema=model_ema)
+                        frozen_mean, choice_map = freeze_mixed_bit_gate(
+                            model, runtime_args, model_ema=model_ema, output_dir=output_dir
+                        )
                         if runtime_args.local_rank == 0:
                             summary = summarize_mixed_bit_gate(model, float(mbg_sched["tau"]))
+                            extra_m = (
+                                f"full_bitops={summary['hard_full_bitops_ratio']:.4f}x "
+                                f"lin_bitops={summary['hard_lin_bitops_ratio']:.4f}x "
+                                f"w_avg={summary['hard_w_avg']:.4f} a_mac={summary['hard_a_avg_mac']:.4f} a_lin={summary['hard_a_avg_lin']:.4f} "
+                                f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
+                                if summary.get("granularity") == "op96"
+                                else ""
+                            )
                             print(
-                                f"MixedBitGateFrozen: epoch={epoch} hard_mean_bits={frozen_mean:.4f} "
+                                f"MixedBitGateFrozen: epoch={epoch} hard_mean_bits={frozen_mean:.4f} {extra_m}"
                                 f"counts={summary.get('counts')} profile={summary.get('profile')}",
                                 flush=True,
                             )
@@ -9725,15 +10045,27 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                     set_gate_optimizer_lr_scale(optimizer, gate_lr_scale)
                     if runtime_args.local_rank == 0:
                         summary = summarize_mixed_bit_gate(model, float(mbg_sched["tau"]))
+                        extra_m = (
+                            f"full_bitops={summary['soft_full_bitops_ratio']:.4f}/{summary['hard_full_bitops_ratio']:.4f} "
+                            f"lin_bitops={summary['hard_lin_bitops_ratio']:.4f} "
+                            f"w_avg={summary['soft_w_avg']:.4f}/{summary['hard_w_avg']:.4f} "
+                            f"a_mac={summary['soft_a_avg_mac']:.4f}/{summary['hard_a_avg_mac']:.4f} "
+                            f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
+                            if summary.get("granularity") == "op96"
+                            else ""
+                        )
                         print(
                             f"MixedBitGateSchedule: epoch={epoch} phase={mbg_sched['phase']} "
                             f"gate_active={mbg_sched['gate_active']} use_hard={mbg_sched['use_hard']} "
                             f"tau={mbg_sched['tau']:.3f} bit_weight={mbg_sched['bit_weight']:.2f} "
                             f"soft_bits={summary.get('soft_mean_bits', 0.0):.4f} "
-                            f"hard_bits={summary.get('hard_mean_bits', 0.0):.4f} "
+                            f"hard_bits={summary.get('hard_mean_bits', 0.0):.4f} {extra_m}"
                             f"counts={summary.get('counts')}",
                             flush=True,
                         )
+
+            if runtime_args.round_curriculum_mode != "none":
+                apply_ofq_round_curriculum(model, runtime_args, epoch, emit_log=True)
 
             train_metrics, total_update_count, stopped_early = train_one_epoch_ofq(
                 epoch,
@@ -9769,10 +10101,21 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                     summary = summarize_mixed_bit_gate(
                         model, float(getattr(runtime_args, "_mixed_bit_active_tau", 1.0))
                     )
+                    extra_m = (
+                        f"full_bitops={summary['soft_full_bitops_ratio']:.4f}/{summary['hard_full_bitops_ratio']:.4f} "
+                        f"lin_bitops={summary['hard_lin_bitops_ratio']:.4f} "
+                        f"w_avg={summary['soft_w_avg']:.4f}/{summary['hard_w_avg']:.4f} "
+                        f"a_mac={summary['soft_a_avg_mac']:.4f}/{summary['hard_a_avg_mac']:.4f} "
+                        f"a_lin={summary['hard_a_avg_lin']:.4f} "
+                        f"ent={summary.get('gate_entropy', 0.0):.3f} med_margin={summary.get('med_margin', 0.0):.4f} "
+                        f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
+                        if summary.get("granularity") == "op96"
+                        else ""
+                    )
                     print(
                         f"MixedBitGateEpochEnd: epoch={epoch} "
                         f"soft_bits={summary.get('soft_mean_bits', 0.0):.4f} "
-                        f"hard_bits={summary.get('hard_mean_bits', 0.0):.4f} "
+                        f"hard_bits={summary.get('hard_mean_bits', 0.0):.4f} {extra_m}"
                         f"counts={summary.get('counts')} profile={summary.get('profile')}",
                         flush=True,
                     )
@@ -9849,6 +10192,7 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                 dist.barrier()
             val_metrics = None
             if should_validate:
+                disable_model_round_curriculum(model)
                 val_metrics = validate_ofq(model, loader_eval, validate_loss_fn, runtime_args, amp_autocast)
                 dynamic_kl_controller.update_after_validation(
                     epoch,
@@ -9858,6 +10202,46 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
                     float(epoch_dynamic_spike_score),
                     runtime_args.local_rank,
                 )
+            if (
+                bool(getattr(runtime_args, "mixed_bit_gate_enable", False))
+                and not bool(getattr(runtime_args, "_mixed_bit_frozen", False))
+                and (epoch + 1) >= int(getattr(runtime_args, "mixed_bit_freeze_epoch", 14))
+                and ((epoch + 1) >= runtime_args.epochs or stopped_early)
+            ):
+                from mixed_bit_gating import freeze_mixed_bit_gate, summarize_mixed_bit_gate
+
+                frozen_mean, choice_map = freeze_mixed_bit_gate(
+                    model, runtime_args, model_ema=model_ema, output_dir=output_dir
+                )
+                if runtime_args.local_rank == 0:
+                    summary = summarize_mixed_bit_gate(model, float(getattr(runtime_args, "_mixed_bit_active_tau", 0.1)))
+                    adj = getattr(runtime_args, "_mixed_bit_frozen_metrics", {}).get("projection_adjusted_gates", -1)
+                    extra_m = (
+                        f"full_bitops={summary['hard_full_bitops_ratio']:.4f}x "
+                        f"lin_bitops={summary['hard_lin_bitops_ratio']:.4f}x "
+                        f"w_avg={summary['hard_w_avg']:.4f} a_mac={summary['hard_a_avg_mac']:.4f} a_lin={summary['hard_a_avg_lin']:.4f} "
+                        f"proj_adj={adj}/96 med_margin={summary.get('med_margin', 0.0):.4f} "
+                        f"w_counts={summary['w_counts']} a_counts={summary['a_counts']} "
+                        if summary.get("granularity") == "op96"
+                        else ""
+                    )
+                    print(
+                        f"MixedBitGateFrozen: epoch={epoch + 1} hard_mean_bits={frozen_mean:.4f} {extra_m}"
+                        f"counts={summary.get('counts')} profile={summary.get('profile')}",
+                        flush=True,
+                    )
+                if loader_eval is not None:
+                    if runtime_args.distributed:
+                        dist.barrier()
+                    disable_model_round_curriculum(model)
+                    frozen_val = validate_ofq(model, loader_eval, validate_loss_fn, runtime_args, amp_autocast)
+                    if runtime_args.local_rank == 0 and isinstance(frozen_val, dict):
+                        print(
+                            f"TestFrozen: [distributed-summary] Loss: {float(frozen_val.get('loss', 0.0)):.4f} "
+                            f"Acc@1: {float(frozen_val.get('top1', 0.0)):.4f} "
+                            f"Acc@5: {float(frozen_val.get('top5', 0.0)):.4f}",
+                            flush=True,
+                        )
             if (
                 val_metrics is not None
                 and epoch == 0
@@ -10178,6 +10562,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-lr", dest="warmup_lr", type=float)
     parser.add_argument("--scheduler-epochs", dest="scheduler_epochs", type=int)
     parser.add_argument("--min-lr", dest="min_lr", type=float)
+    parser.add_argument("--cooldown-min-lr", dest="cooldown_min_lr", type=float)
     parser.add_argument("--resume", type=str)
     parser.add_argument("--no-resume-opt", dest="no_resume_opt", action="store_true")
     parser.add_argument("--resume-opt-force-lr", dest="resume_opt_force_lr", action="store_true", help="恢复 optimizer state 后强制把 param group lr 改回命令行 --lr")
@@ -10420,6 +10805,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dynamic-kl-controller-tsv", dest="dynamic_kl_controller_tsv", type=str, default=None, help="dynamic KL controller TSV 输出路径")
     parser.add_argument("--dynamic-kl-prior-source", dest="dynamic_kl_prior_source", type=str, default=None, help="controller 使用的 head prior 来源说明")
     parser.add_argument("--epoch-lr-overrides", dest="epoch_lr_overrides", type=str, default=None, help="按 epoch 固定 LR，格式 epoch:value,epoch:value")
+    add_round_curriculum_arguments(parser, defaults=True)
     parser.add_argument("--progressive-bit-schedule", dest="progressive_bit_schedule", type=str, default=None, help="按 epoch 切换 fake-quant bit-width，格式 epoch:wbits:abits,epoch:wbits:abits")
     parser.add_argument("--progressive-bit-rescale-lsq", dest="progressive_bit_rescale_lsq", action="store_true", help="切换 LSQ bit-width 时按 sqrt(old_thd_pos/new_thd_pos) 重缩放 learned scale")
     parser.add_argument("--progressive-bit-recalibrate-epochs", dest="progressive_bit_recalibrate_epochs", type=str, default=None, help="bit 切换后重校准 LSQ alpha 的 epoch 列表，例如 2,3")

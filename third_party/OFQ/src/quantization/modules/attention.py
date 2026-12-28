@@ -42,7 +42,7 @@ class QAttention(deit_attention):
         self.input_channelwise = input_channelwise
 
         self.qkv = QLinear(
-            m = self.qkv,
+            m = m.qkv,
             weight_bits = weight_bits,
             input_bits = input_bits,
             weight_channelwise = weight_channelwise,
@@ -55,7 +55,7 @@ class QAttention(deit_attention):
             pretrained_initialized = pretrained_initialized
         )
         self.proj = QLinear(
-            m = self.proj,
+            m = m.proj,
             weight_bits = weight_bits,
             input_bits = input_bits,
             weight_channelwise = weight_channelwise,
@@ -165,7 +165,7 @@ class QAttention_qkreparam(deit_attention):
         self.v_quant = StatsQuantizer(num_bits=self.weight_bits, clip_learnable=wq_learnable)#.to(m.weight.device)
         
         self.proj = QLinear(
-            m = self.proj,
+            m = m.proj,
             weight_bits = weight_bits,
             input_bits = input_bits,
             weight_channelwise = weight_channelwise,
@@ -291,7 +291,7 @@ class QAttention_qkreparam_4_cga(deit_attention):
         self.v_quant = StatsQuantizer(num_bits=self.weight_bits, clip_learnable=wq_learnable)#.to(m.weight.device)
         
         self.proj = QLinear(
-            m = self.proj,
+            m = m.proj,
             weight_bits = weight_bits,
             input_bits = input_bits,
             weight_channelwise = weight_channelwise,
