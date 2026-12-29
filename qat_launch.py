@@ -9261,6 +9261,11 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
         _od = {"bf16": torch.bfloat16, "fp32": torch.float32, "auto": None}.get(_od_name)
         if _od_name not in {"bf16", "fp32", "auto"}:
             raise ValueError(f"Unsupported --triton-lsq-seeq-out-dtype={_od_name!r}")
+        _sharing = os.environ.get("OFQ_SHARING_STRATEGY", "file_system").strip().lower()
+        if _sharing in {"file_system", "file_descriptor"}:
+            torch.multiprocessing.set_sharing_strategy(_sharing)
+            if runtime_args.local_rank == 0:
+                print(f"Set torch.multiprocessing sharing_strategy={_sharing} (avoids ulimit -n=1024 worker kills)")
         _tri_stats = patch_model_triton_lsq_seeq(model, out_dtype=_od)
         if runtime_args.local_rank == 0:
             print(f"Enabled fused Triton Bias+LSQ+SEEQ+Bias (out_dtype={_od_name}): {_tri_stats}")
