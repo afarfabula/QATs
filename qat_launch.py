@@ -791,6 +791,10 @@ def build_ofq(args: argparse.Namespace) -> Tuple[List[str], Path, Dict[str, str]
     append_optional_value(command, "--amp-dtype", args.amp_dtype if args.amp or use_native_amp else None)
     append_optional_flag(command, "--channels-last", args.channels_last)
     append_optional_flag(command, "--pin-mem", getattr(args, "pin_mem", False))
+    if getattr(args, "triton_lsq_seeq", False):
+        append_optional_flag(command, "--triton-lsq-seeq", True)
+        append_optional_value(command, "--triton-lsq-seeq-out-dtype", getattr(args, "triton_lsq_seeq_out_dtype", None))
+        append_optional_flag(command, "--no-compile-teacher", getattr(args, "no_compile_teacher", False))
 
     command.extend(args.extra_arg)
     return command, repo, env
@@ -942,6 +946,9 @@ def build_ofq_runtime_overrides(extra_args: Sequence[str]) -> Dict[str, object]:
     parser.add_argument("--compile", dest="compile", action="store_true")
     parser.add_argument("--compile-mode", dest="compile_mode", type=str)
     parser.add_argument("--channels-last", dest="channels_last", action="store_true")
+    parser.add_argument("--triton-lsq-seeq", dest="triton_lsq_seeq", action="store_true")
+    parser.add_argument("--triton-lsq-seeq-out-dtype", dest="triton_lsq_seeq_out_dtype", choices=["bf16", "fp32", "auto"], default="bf16")
+    parser.add_argument("--no-compile-teacher", dest="no_compile_teacher", action="store_true")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--aa", type=str)
     parser.add_argument("--reprob", type=float)
@@ -1497,6 +1504,9 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
         "gradient_as_bucket_view": True,
         "compile": False,
         "compile_mode": "reduce-overhead",
+        "triton_lsq_seeq": False,
+        "triton_lsq_seeq_out_dtype": "bf16",
+        "no_compile_teacher": False,
         "output": str((ROOT / "outputs" / "ofq").resolve()),
         "experiment": None,
         "eval_metric": "top1",
@@ -2356,6 +2366,12 @@ def build_ofq_runtime_config(args: argparse.Namespace) -> SimpleNamespace:
         defaults["compile"] = True
     if args.compile_mode is not None:
         defaults["compile_mode"] = args.compile_mode
+    if getattr(args, "triton_lsq_seeq", False):
+        defaults["triton_lsq_seeq"] = True
+    if getattr(args, "triton_lsq_seeq_out_dtype", None) is not None:
+        defaults["triton_lsq_seeq_out_dtype"] = str(args.triton_lsq_seeq_out_dtype).strip().lower()
+    if getattr(args, "no_compile_teacher", False):
+        defaults["no_compile_teacher"] = True
 
     for name, default, _ in _ROUND_CURRICULUM_OPTIONS:
         key = f"round_curriculum_{name}"
@@ -9225,10 +9241,29 @@ def run_unified_ofq(local_rank: int, runtime_args: SimpleNamespace) -> None:
             print("create teacher model")
         teacher = create_ofq_teacher_model(runtime_args).cuda()
         teacher.eval()
+        if bool(getattr(runtime_args, "triton_lsq_seeq", False)) and not bool(getattr(runtime_args, "no_compile_teacher", False)):
+            try:
+                teacher = torch.compile(teacher, mode="default")
+                if runtime_args.local_rank == 0:
+                    print("Enabled torch.compile(mode=default) for frozen KD teacher (--triton-lsq-seeq)")
+            except Exception as _exc:
+                if runtime_args.local_rank == 0:
+                    print(f"[WARN] teacher torch.compile failed, falling back to eager: {_exc!r}")
 
     model.cuda()
     if runtime_args.channels_last:
         model = model.to(memory_format=torch.channels_last)
+    if bool(getattr(runtime_args, "triton_lsq_seeq", False)):
+        if float(getattr(runtime_args, "act_bin_margin_weight", 0.0)) > 0.0 or float(getattr(runtime_args, "attention_quant_weight", 0.0)) > 0.0:
+            raise ValueError("--triton-lsq-seeq fuses leaf quantizers and cannot be combined with act_bin_margin_weight > 0 or attention_quant_weight > 0 hooks")
+        from triton_lsq_seeq import patch_model_triton_lsq_seeq
+        _od_name = str(getattr(runtime_args, "triton_lsq_seeq_out_dtype", "bf16")).strip().lower()
+        _od = {"bf16": torch.bfloat16, "fp32": torch.float32, "auto": None}.get(_od_name)
+        if _od_name not in {"bf16", "fp32", "auto"}:
+            raise ValueError(f"Unsupported --triton-lsq-seeq-out-dtype={_od_name!r}")
+        _tri_stats = patch_model_triton_lsq_seeq(model, out_dtype=_od)
+        if runtime_args.local_rank == 0:
+            print(f"Enabled fused Triton Bias+LSQ+SEEQ+Bias (out_dtype={_od_name}): {_tri_stats}")
     if runtime_args.compile:
         if runtime_args.local_rank == 0:
             print(f"Compiling OFQ model with torch.compile mode={runtime_args.compile_mode}")
@@ -10867,6 +10902,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--channels-last", dest="channels_last", action="store_true", help="Use channels_last memory format where supported")
     parser.add_argument("--compile", action="store_true", help="AOQ torch.compile")
     parser.add_argument("--compile-mode", dest="compile_mode", type=str, default="default", help="AOQ torch.compile mode")
+    parser.add_argument("--triton-lsq-seeq", dest="triton_lsq_seeq", action="store_true", help="Enable opt-in fused Triton Bias+LSQ+SEEQ+Bias kernels (Stage 2C) + compiled KD teacher")
+    parser.add_argument("--triton-lsq-seeq-out-dtype", dest="triton_lsq_seeq_out_dtype", choices=["bf16", "fp32", "auto"], default="bf16", help="Output dtype for fused Triton LSQ+SEEQ kernels (internal math always FP32)")
+    parser.add_argument("--no-compile-teacher", dest="no_compile_teacher", action="store_true", help="Disable automatic torch.compile on KD teacher when --triton-lsq-seeq is set")
     parser.add_argument("--compile-backend", dest="compile_backend", type=str, default="inductor", help="AOQ torch.compile backend")
     parser.add_argument("--prefetch-factor", dest="prefetch_factor", type=int, default=4, help="AOQ dataloader prefetch factor")
     parser.add_argument("--persistent-workers", dest="persistent_workers", action="store_true", help="AOQ persistent workers")
